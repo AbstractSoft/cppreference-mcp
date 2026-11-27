@@ -75,63 +75,59 @@ set(BUILD_TESTS OFF)
 FetchContent_MakeAvailable(thread_pool)
 unset(BUILD_TESTS)
 
-# Fetch configuration from GitHub (header-only, fetch sources only)
+# Fetch configuration from GitHub (header-only, fetch sources only).
+# The upstream project is deliberately not added to the build: its
+# CMakeLists.txt would define a second create_output_dir target and pull in
+# GoogleTest. Pointing SOURCE_SUBDIR at a directory that has no
+# CMakeLists.txt makes FetchContent_MakeAvailable() stop after downloading,
+# which is the supported replacement for FetchContent_Populate().
 FetchContent_Declare(
     configuration
     GIT_REPOSITORY https://github.com/AbstractSoft/configuration.git
     GIT_TAG main
+    SOURCE_SUBDIR no-cmake
 )
-cmake_policy(PUSH)
-cmake_policy(SET CMP0169 OLD)
-FetchContent_GetProperties(configuration)
-if(NOT configuration_POPULATED)
-    FetchContent_Populate(configuration)
-    add_library(configuration_lib INTERFACE)
-    target_include_directories(configuration_lib INTERFACE
-        ${configuration_SOURCE_DIR}/include
-    )
-    target_link_libraries(configuration_lib INTERFACE nlohmann_json::nlohmann_json)
-    add_library(configuration::configuration ALIAS configuration_lib)
-endif()
-cmake_policy(POP)
+FetchContent_MakeAvailable(configuration)
+
+add_library(configuration_lib INTERFACE)
+target_include_directories(configuration_lib INTERFACE
+    ${configuration_SOURCE_DIR}/include
+)
+target_link_libraries(configuration_lib INTERFACE nlohmann_json::nlohmann_json)
+add_library(configuration::configuration ALIAS configuration_lib)
 
 # SQLite3
 find_package(SQLite3 REQUIRED)
 
-# html_md library (HTML-to-markdown converter, depends on gumbo-parser)
-include(FetchContent)
-
+# html_md library (HTML-to-markdown converter, depends on gumbo-parser).
+# Neither upstream project is added to the build: html_md's CMakeLists would
+# also build its example and copy headers into out/, and gumbo's sources are
+# compiled into our own `gumbo` target below. Pointing SOURCE_SUBDIR at a
+# directory without a CMakeLists.txt makes FetchContent_MakeAvailable() stop
+# after populating — the supported replacement for the deprecated
+# FetchContent_Populate().
 FetchContent_Declare(
         gumbo
         GIT_REPOSITORY https://codeberg.org/gumbo-parser/gumbo-parser.git
         GIT_TAG 0.13.2
         GIT_SHALLOW TRUE
+        SOURCE_SUBDIR no-cmake
 )
+FetchContent_MakeAvailable(gumbo)
+
+file(GLOB _gumbo_c_files "${gumbo_SOURCE_DIR}/src/*.c")
+add_library(gumbo STATIC ${_gumbo_c_files})
+target_include_directories(gumbo PUBLIC "${gumbo_SOURCE_DIR}/src")
+set_target_properties(gumbo PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
 
 FetchContent_Declare(
         html_md
         GIT_REPOSITORY https://github.com/AbstractSoft/html_md.git
         GIT_TAG main
         GIT_SHALLOW TRUE
+        SOURCE_SUBDIR no-cmake
 )
-
-FetchContent_GetProperties(gumbo)
-if(NOT gumbo_POPULATED)
-    FetchContent_Populate(gumbo)
-    file(GLOB _gumbo_c_files "${gumbo_SOURCE_DIR}/src/*.c")
-    set(_gumbo_cmake_content "cmake_minimum_required(VERSION 3.15)\nproject(gumbo C)\nset(CMAKE_C_STANDARD 99)\nset(CMAKE_C_STANDARD_REQUIRED ON)\nset(_gumbo_srcs\n")
-    foreach(_src IN LISTS _gumbo_c_files)
-        string(APPEND _gumbo_cmake_content "    \"${_src}\"\n")
-    endforeach()
-    string(APPEND _gumbo_cmake_content ")\nadd_library(gumbo STATIC \${_gumbo_srcs})\ntarget_include_directories(gumbo PUBLIC\n    \"${gumbo_SOURCE_DIR}/src\"\n)\n")
-    file(WRITE "${gumbo_BINARY_DIR}/CMakeLists.txt" "${_gumbo_cmake_content}")
-    add_subdirectory("${gumbo_BINARY_DIR}" "${gumbo_BINARY_DIR}/_build")
-endif()
-
-FetchContent_GetProperties(html_md)
-if(NOT html_md_POPULATED)
-    FetchContent_Populate(html_md)
-endif()
+FetchContent_MakeAvailable(html_md)
 
 add_library(html_md STATIC "${html_md_SOURCE_DIR}/src/converter.cpp")
 target_include_directories(html_md PUBLIC "${html_md_SOURCE_DIR}/include")
@@ -208,8 +204,10 @@ if(BUILD_TESTS)
     add_executable(cppreference-mcp-tests
         tests/parser_tests.cpp
         tests/protocol_tests.cpp
+        tests/config_tests.cpp
         src/parser/html_to_md.cpp
         src/server/protocol.cpp
+        src/config/config.cpp
     )
 
     target_link_libraries(cppreference-mcp-tests PRIVATE
@@ -221,6 +219,7 @@ if(BUILD_TESTS)
     target_include_directories(cppreference-mcp-tests PRIVATE
         ${CMAKE_SOURCE_DIR}/src
         ${html_md_SOURCE_DIR}/include
+        ${configuration_SOURCE_DIR}/include
     )
 
     if(ENABLE_COVERAGE)
@@ -238,4 +237,27 @@ if(BUILD_TESTS)
 
     include(GoogleTest)
     gtest_discover_tests(cppreference-mcp-tests)
+endif()
+
+# Fuzz targets (need a toolchain with libFuzzer: -fsanitize=fuzzer)
+option(BUILD_FUZZ_TARGETS "Build libFuzzer harnesses" OFF)
+
+if(BUILD_FUZZ_TARGETS)
+    add_executable(cppreference-mcp-fuzz-protocol
+        tests/fuzz_protocol.cpp
+        src/server/protocol.cpp
+    )
+
+    target_link_libraries(cppreference-mcp-fuzz-protocol PRIVATE
+        nlohmann_json::nlohmann_json
+    )
+
+    target_include_directories(cppreference-mcp-fuzz-protocol PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+    )
+
+    target_compile_options(cppreference-mcp-fuzz-protocol PRIVATE
+        -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
+    target_link_options(cppreference-mcp-fuzz-protocol PRIVATE
+        -fsanitize=fuzzer,address,undefined)
 endif()

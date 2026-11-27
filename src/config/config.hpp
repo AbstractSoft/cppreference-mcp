@@ -1,8 +1,8 @@
 #ifndef CPPREFERENCE_CONFIG_HPP
 #define CPPREFERENCE_CONFIG_HPP
 
-#include "field_reflection.hpp"
 #include "configuration.hpp"
+#include "field_reflection.hpp"
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -13,7 +13,7 @@ namespace cppreference::config
     {
         bool enabled = true;
         std::string path = "./cache.db";
-        int64_t default_ttl_seconds = 300;
+        size_t default_ttl_seconds = 300;
         size_t max_size_mb = 50;
 
         static constexpr auto fields()
@@ -30,9 +30,9 @@ namespace cppreference::config
     struct ClientConfig : Reflectable<ClientConfig>
     {
         std::string base_url = "https://en.cppreference.com";
-        int timeout_seconds = 10;
-        int rate_limit_retry_delay_ms = 1000;
-        int max_retries = 3;
+        size_t timeout_seconds = 10;
+        size_t rate_limit_retry_delay_ms = 1000;
+        size_t max_retries = 3;
 
         static constexpr auto fields()
         {

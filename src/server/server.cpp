@@ -22,10 +22,13 @@ namespace cppreference::server
         constexpr int http_status_not_acceptable = 406;
         constexpr int http_status_internal_error = 500;
 
-        std::string json_to_string(const nlohmann::json& j)
+        // Largest JSON-RPC request body accepted over HTTP (1 MiB).
+        constexpr size_t max_request_body_bytes = 1024 * 1024;
+
+        std::string json_to_string(const nlohmann::json& document)
         {
             try {
-                return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                return document.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
             } catch (const std::exception& e) {
                 return std::string{"JSON serialization error: "} + e.what();
             }
@@ -178,7 +181,9 @@ namespace cppreference::server
           }
           , cache_{
               cfg.get_cache_config().path,
-              cfg.get_cache_config().default_ttl_seconds,
+              // TTL is a size_t in configuration but signed here on purpose:
+              // it is added to a wall-clock time in SqliteDb::put.
+              static_cast<int64_t>(cfg.get_cache_config().default_ttl_seconds),
               cfg.get_cache_config().max_size_mb
           }
           , pool_{cfg.get_server_config().thread_pool_size}
@@ -213,18 +218,17 @@ namespace cppreference::server
               }
           }
     {
-        unsigned int http_port = cfg.get_server_config().http_port;
-        if (http_port > 0)
+        // server.http_port is validated to 1024..65535, so the HTTP transport
+        // is always available.
+        http_server_ = std::make_unique<httplib::Server>();
+        http_server_->set_payload_max_length(max_request_body_bytes);
+
+        http_server_->Post("/", [this](const httplib::Request& req, httplib::Response& res)
         {
-            http_server_ = std::make_unique<httplib::Server>();
+            handle_http_request(req, res);
+        });
 
-            http_server_->Post("/", [this](const httplib::Request& req, httplib::Response& res)
-            {
-                handle_http_request(req, res);
-            });
-
-            g_http_server = http_server_.get();
-        }
+        g_http_server = http_server_.get();
     }
 
     Server::~Server()
@@ -244,78 +248,26 @@ namespace cppreference::server
 
     void Server::run()
     {
-        std::setvbuf(stdout, nullptr, _IONBF, 0);
         std::setvbuf(stderr, nullptr, _IONBF, 0);
 
         log_message("Starting cppreference MCP server");
 
-        unsigned int http_port = config_.get_server_config().http_port;
-        if (http_port > 0)
+        // HTTP-only transport: the constructor always builds the listener,
+        // because configuration requires http_port in 1024..65535. The stdio
+        // transport was removed, along with port 0, which used to select it.
+        const unsigned int http_port = config_.get_server_config().http_port;
+        log_message((std::string{"HTTP server starting on port "} + std::to_string(http_port)).c_str());
+        log_message((std::string{"Cache initialized: "} + config_.get_cache_config().path).c_str());
+
+        signal(SIGINT, shutdown_handler);
+        signal(SIGTERM, shutdown_handler);
+
+        if (!http_server_->listen("", http_port))
         {
-            log_message((std::string{"HTTP server starting on port "} + std::to_string(http_port)).c_str());
-            log_message((std::string{"Cache initialized: "} + config_.get_cache_config().path).c_str());
-
-            signal(SIGINT, shutdown_handler);
-            signal(SIGTERM, shutdown_handler);
-
-            bool listen_ok = http_server_->listen("", http_port);
-            if (!listen_ok)
-            {
-                log_message("Failed to start HTTP server");
-                g_http_server = nullptr;
-                return;
-            }
-
-            g_http_server = nullptr;
+            log_message("Failed to start HTTP server");
         }
-        else
-        {
-            log_message(
-                (std::string{"Client timeout: "} + std::to_string(config_.get_client_config().timeout_seconds) + "s").
-                c_str());
-            log_message(
-                (std::string{"Cache enabled: "} + std::string{
-                    config_.get_cache_config().enabled ? "yes" : "no"
-                }).c_str());
-            log_message((std::string{"Cache initialized: "} + config_.get_cache_config().path).c_str());
 
-            // stdio mode
-            std::string line;
-            while (std::getline(std::cin, line))
-            {
-                if (line.empty())
-                {
-                    continue;
-                }
-
-                try
-                {
-                    auto request = nlohmann::json::parse(line);
-                    auto response = protocol_.handle_request(request, RequestContext{});
-                    if (!response.has_value())
-                    {
-                        // JSON-RPC notifications never receive a response.
-                        continue;
-                    }
-                    std::cout << json_to_string(*response) << '\n';
-                    std::cout.flush();
-                }
-                catch (const nlohmann::json::parse_error& /*e*/)
-                {
-                    // malformed line — skip it
-                }
-                catch (const std::exception& e)
-                {
-                    nlohmann::json error{
-                        {"jsonrpc", "2.0"},
-                        {"id", nullptr},
-                        {"error", {{"code", -32603}, {"message", e.what()}}}
-                    };
-                    std::cout << json_to_string(error) << '\n';
-                    std::cout.flush();
-                }
-            }
-        }
+        g_http_server = nullptr;
     }
 
     void Server::handle_http_request(const httplib::Request& req, httplib::Response& res)
@@ -397,8 +349,8 @@ namespace cppreference::server
             return;
         }
 
-        res.set_content(json_to_string(*response), "application/json");
-        res.status = http_status_for(*response);
+        res.set_content(json_to_string(response->body), "application/json");
+        res.status = http_status_for(response->body, response->era);
     }
 
     nlohmann::json Server::handle_tools_call_sync(const nlohmann::json& params)
@@ -458,7 +410,6 @@ namespace cppreference::server
         std::string content;
         std::string html;
         bool has_cache = false;
-        int search_retries = retries;
 
         if (config_.get_cache_config().enabled)
         {

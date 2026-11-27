@@ -19,6 +19,24 @@ cmake --build cmake-build-debug
 ctest --test-dir cmake-build-debug --output-on-failure
 ```
 
+Suites: `ParserTest` (markdown conversion), `ProtocolTest` + `EraTest` +
+`HttpStatus` (MCP protocol), `ConfigTest`/`ConfigTypes` (validation).
+
+Fuzz target for the request boundary (`tests/fuzz_protocol.cpp`):
+
+```bash
+cmake -S . -B cmake-build-fuzz -G Ninja -DBUILD_FUZZ_TARGETS=ON \
+    -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
+    -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++
+cmake --build cmake-build-fuzz --target cppreference-mcp-fuzz-protocol
+./out/Debug/cppreference-mcp-fuzz-protocol -max_total_time=90 <corpus-dir>
+```
+
+AppleClang has the `fuzzer/FuzzedDataProvider.h` header but not the
+`libclang_rt.fuzzer_osx.a` runtime, so the fuzz target must be configured
+with Homebrew LLVM clang. Plain `clang-tidy` from the CLion toolchain also
+fails to find its builtin headers here; use `/opt/homebrew/opt/llvm/bin/clang-tidy`.
+
 Coverage (Clang):
 
 ```bash
@@ -44,7 +62,7 @@ src/
 │   └── get_page_html()       — direct HTML fetch for parser
 ├── server/                   — MCP JSON-RPC 2.0 server (2026-07-28)
 │   ├── protocol.cpp/hpp      — request validation and method dispatch
-│   ├── server.cpp/hpp        — stdio/HTTP transports, tool execution
+│   ├── server.cpp/hpp        — HTTP transport, tool execution
 │   ├── discover_result()     — capabilities and supported versions
 │   ├── list_tools_result()   — advertise cppreference-lookup tool
 │   └── handle_tools_call_sync() — search → cache → fetch → parse
@@ -74,22 +92,38 @@ Namespaces match folder structure: `cppreference::client`,
 
 ## MCP Protocol
 
-Targets revision `2026-07-28` only. The legacy `initialize` handshake is
-gone.
+Dual-era server, as described by the 2026-07-28 backward-compatibility
+rules. The era is chosen per request: `params._meta` carrying
+`io.modelcontextprotocol/protocolVersion` means modern, anything else
+means the legacy handshake.
 
-- Every request carries `params._meta` with
-  `io.modelcontextprotocol/protocolVersion`,
-  `io.modelcontextprotocol/clientInfo`, and
-  `io.modelcontextprotocol/clientCapabilities`.
-- Methods: `server/discover`, `tools/list`, `tools/call`. `initialize`
-  returns `-32601` (method not found).
-- Results carry `resultType`; discover and list results also carry
-  `ttlMs` and `cacheScope`.
+Modern era (stateless):
+
+- Methods: `server/discover`, `tools/list`, `tools/call`, `ping`.
+  `initialize` returns `-32601` here; send `server/discover`.
+- `params._meta` must also carry `clientInfo` and `clientCapabilities`.
+- Results carry `resultType`; discover and list results also carry `ttlMs`
+  and `cacheScope`.
 - Streamable HTTP requires `Accept: application/json, text/event-stream`
   and mirrors body fields into `MCP-Protocol-Version`, `Mcp-Method`, and
-  `Mcp-Name` (for `tools/call`).
-- Header mismatches return `-32020`; unsupported versions return
-  `-32022`.
+  `Mcp-Name` (for `tools/call`). Mismatches return `-32020`.
+- Unsupported revisions return `-32022`, whose `data.supported` lists the
+  modern and legacy revisions so a client can fall back.
+
+Legacy era (initialize handshake — what OpenCode sends unless its
+`protocol` is set to `auto` or `2026-07-28`):
+
+- `initialize` negotiates `2025-11-25`, `2025-06-18` or `2025-03-26`,
+  echoing the requested revision or answering with the newest.
+- `tools/list` and `tools/call` strip modern-only fields (`resultType`,
+  `ttlMs`, `cacheScope`, `_meta`).
+- No `Mcp-Session-Id` is issued; sessions are optional in that revision.
+- Header mirroring is not enforced.
+
+HTTP status mapping differs by era: modern errors map `-32601` to 404 and
+parameter/header errors to 400, while legacy errors return 200 so the
+client can read the JSON-RPC body. Framing errors (`-32700`, `-32600`)
+stay 400 in both eras.
 
 ## Threading
 
@@ -119,6 +153,9 @@ gone.
 
 - Fetched from `https://github.com/AbstractSoft/html_md.git` via CMake
   FetchContent.
+- Only the sources are downloaded: `SOURCE_SUBDIR no-cmake` keeps
+  upstream's CMakeLists (and its example target) out of the build, so the
+  root CMakeLists defines the `html_md` target itself.
 - Powered by gumbo-parser (HTML5 parser, Apache 2.0).
 - Thread-safe: concurrent `convert()` calls on the same instance.
 - Converts: headings, paragraphs, lists, links, images, code blocks,
@@ -131,8 +168,9 @@ gone.
 - Fetched from `https://codeberg.org/gumbo-parser/gumbo-parser.git`
   v0.13.2 via FetchContent.
 - C99 HTML5 parser, Apache 2.0.
-- Meson-based project — CMake wrapper generated at configure time to
-  build as a static library.
+- Meson-based project with no `CMakeLists.txt`, so
+  `FetchContent_MakeAvailable()` only downloads it; the root CMakeLists
+  globs `src/*.c` into a `gumbo` static library (`C_STANDARD 99`).
 - Handles HTML5 parsing with proper DOM tree construction.
 
 ### Post-Processing (html_to_md.cpp)
@@ -194,7 +232,8 @@ Fetched at configure time via CMake FetchContent:
 - `AbstractSoft/thread_pool` (async task queue)
 - `AbstractSoft/configuration` (JSON config loading, header-only)
 - `AbstractSoft/html_md` (HTML-to-markdown converter, Apache 2.0)
-- `gumbo-parser` 0.13.2 (HTML5 parser, Apache 2.0) — fetched by html_md
+- `gumbo-parser` 0.13.2 (HTML5 parser, Apache 2.0) — fetched directly,
+  not through html_md's own declaration
 
 System:
 
@@ -229,8 +268,17 @@ copy next to the executable is used.
 }
 ```
 
-- `http_port` > 0 → HTTP server mode (JSON-RPC over POST `/`); 0 → stdio
-  mode
+- Every validated value must be positive; the bounds are `size_t` and each
+  field has a lower and an upper limit (`config.cpp`, `require_range()`):
+  `default_ttl_seconds` 1..86400, `max_size_mb` 1..1024,
+  `timeout_seconds` 1..3600, `rate_limit_retry_delay_ms` 1..60000,
+  `max_retries` 1..10, `thread_pool_size` 1..256, `http_port` 1024..65535.
+- An upper bound is mandatory on every `size_t` field: nlohmann turns a
+  negative JSON number into a huge unsigned value instead of rejecting it,
+  so a lower-bound-only check would accept it.
+- `http_port` carries JSON-RPC over POST `/` and must be 1024..65535. The
+  stdio transport has been removed: port 0, which used to select it, is
+  rejected, and `Server::run()` is HTTP-only.
 - `dump_files` → saves parsed `.md` and raw `.html` to the `files/`
   directory
 
@@ -257,6 +305,8 @@ CREATE TABLE IF NOT EXISTS cache (
 ## Tooling
 
 - C++23 required (`#error` guard in source)
+- Dependencies use `FetchContent_MakeAvailable()` only; the deprecated
+  `FetchContent_Populate()` (policy `CMP0169`) is not called anywhere
 - clangd LSP configured via `opencode.json` with `--clang-tidy`
 - `compile_commands.json` present (generated by CMake)
 - Build artifacts live in `out/<Debug|Release>/` (gitignored)

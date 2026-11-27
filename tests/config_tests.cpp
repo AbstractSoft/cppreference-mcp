@@ -1,0 +1,264 @@
+#include "gtest/gtest.h"
+#include "config/config.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <atomic>
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+using cppreference::config::CacheConfig;
+using cppreference::config::ClientConfig;
+using cppreference::config::Config;
+using cppreference::config::ServerConfig;
+
+namespace
+{
+    std::string base_document()
+    {
+        return R"({
+            "cache": { "enabled": true, "path": "./t.db", "default_ttl_seconds": 300, "max_size_mb": 50 },
+            "client": { "base_url": "https://en.cppreference.com", "timeout_seconds": 30,
+                        "rate_limit_retry_delay_ms": 1000, "max_retries": 3 },
+            "content": { "dump_files": false },
+            "server": { "thread_pool_size": 10, "http_port": 8082 }
+        })";
+    }
+
+    // One field of one section overridden; everything else stays valid, so a
+    // rejection can only be about the field under test.
+    std::string with_value(const std::string& section, const std::string& field, const nlohmann::json& value)
+    {
+        auto document = nlohmann::json::parse(base_document());
+        document[section][field] = value;
+        return document.dump();
+    }
+
+    // std::filesystem::unique_path() is not implemented in Apple libc++, so
+    // names come from a process-local counter instead.
+    std::filesystem::path temp_config_path()
+    {
+        static std::atomic<int> counter{0};
+        return std::filesystem::temp_directory_path() /
+            ("cppreference-mcp-config-" + std::to_string(counter++) + ".json");
+    }
+
+    void expect_rejects(const std::string& body, const std::string& expected_in_message)
+    {
+        const auto path = temp_config_path();
+        {
+            std::ofstream stream{path};
+            stream << body;
+        }
+
+        try
+        {
+            Config{path.string()};
+            std::filesystem::remove(path);
+            FAIL() << "expected std::runtime_error for " << expected_in_message;
+        }
+        catch (const std::runtime_error& error)
+        {
+            std::filesystem::remove(path);
+            EXPECT_NE(std::string{error.what()}.find(expected_in_message), std::string::npos) << error.what();
+        }
+    }
+
+    void expect_accepts(const std::string& body)
+    {
+        const auto path = temp_config_path();
+        {
+            std::ofstream stream{path};
+            stream << body;
+        }
+        EXPECT_NO_THROW(Config{path.string()});
+        std::filesystem::remove(path);
+    }
+} // namespace
+
+// The validation bounds are size_t. If a field ever reverts to a signed type
+// the comparisons start converting silently and the meaning of validation
+// changes with them, so the types are pinned at compile time.
+TEST(ConfigTypes, ValidatedFieldsAreUnsigned)
+{
+    static_assert(std::is_same_v<decltype(CacheConfig::default_ttl_seconds), std::size_t>);
+    static_assert(std::is_same_v<decltype(CacheConfig::max_size_mb), std::size_t>);
+    static_assert(std::is_same_v<decltype(ClientConfig::timeout_seconds), std::size_t>);
+    static_assert(std::is_same_v<decltype(ClientConfig::rate_limit_retry_delay_ms), std::size_t>);
+    static_assert(std::is_same_v<decltype(ClientConfig::max_retries), std::size_t>);
+    static_assert(std::is_same_v<decltype(ServerConfig::thread_pool_size), std::size_t>);
+    SUCCEED();
+}
+
+TEST(ConfigTest, ReadsAValidDocument)
+{
+    const auto path = temp_config_path();
+    {
+        std::ofstream stream{path};
+        stream << base_document();
+    }
+
+    const Config cfg{path.string()};
+    EXPECT_TRUE(cfg.get_cache_config().enabled);
+    EXPECT_EQ(cfg.get_cache_config().default_ttl_seconds, 300u);
+    EXPECT_EQ(cfg.get_cache_config().max_size_mb, 50u);
+    EXPECT_EQ(cfg.get_client_config().timeout_seconds, 30u);
+    EXPECT_EQ(cfg.get_client_config().max_retries, 3u);
+    EXPECT_EQ(cfg.get_server_config().thread_pool_size, 10u);
+    EXPECT_EQ(cfg.get_server_config().http_port, 8082u);
+
+    std::filesystem::remove(path);
+}
+
+TEST(ConfigTest, AcceptsBothRangeEdges)
+{
+    expect_accepts(R"({
+        "cache": { "enabled": true, "path": "./t.db", "default_ttl_seconds": 1, "max_size_mb": 1 },
+        "client": { "base_url": "https://en.cppreference.com", "timeout_seconds": 1,
+                    "rate_limit_retry_delay_ms": 1, "max_retries": 1 },
+        "content": { "dump_files": false },
+        "server": { "thread_pool_size": 1, "http_port": 1024 }
+    })");
+
+    expect_accepts(R"({
+        "cache": { "enabled": true, "path": "./t.db", "default_ttl_seconds": 86400, "max_size_mb": 1024 },
+        "client": { "base_url": "https://en.cppreference.com", "timeout_seconds": 3600,
+                    "rate_limit_retry_delay_ms": 60000, "max_retries": 10 },
+        "content": { "dump_files": false },
+        "server": { "thread_pool_size": 256, "http_port": 65535 }
+    })");
+}
+
+// ── Lower bounds ─────────────────────────────────────────────────────────────
+
+TEST(ConfigTest, RejectsZeroTtl)
+{
+    expect_rejects(with_value("cache", "default_ttl_seconds", 0), "cache.default_ttl_seconds");
+}
+
+TEST(ConfigTest, RejectsZeroMaxSizeMb)
+{
+    expect_rejects(with_value("cache", "max_size_mb", 0), "cache.max_size_mb");
+}
+
+TEST(ConfigTest, RejectsZeroTimeout)
+{
+    expect_rejects(with_value("client", "timeout_seconds", 0), "client.timeout_seconds");
+}
+
+TEST(ConfigTest, RejectsZeroRetryDelay)
+{
+    expect_rejects(with_value("client", "rate_limit_retry_delay_ms", 0), "client.rate_limit_retry_delay_ms");
+}
+
+TEST(ConfigTest, RejectsZeroThreadPoolSize)
+{
+    expect_rejects(with_value("server", "thread_pool_size", 0), "server.thread_pool_size");
+}
+
+// ── Upper bounds ─────────────────────────────────────────────────────────────
+
+TEST(ConfigTest, RejectsTtlAboveRange)
+{
+    expect_rejects(with_value("cache", "default_ttl_seconds", 86401), "cache.default_ttl_seconds");
+}
+
+TEST(ConfigTest, RejectsMaxSizeMbAboveRange)
+{
+    expect_rejects(with_value("cache", "max_size_mb", 1025), "cache.max_size_mb");
+}
+
+TEST(ConfigTest, RejectsTimeoutAboveRange)
+{
+    expect_rejects(with_value("client", "timeout_seconds", 3601), "client.timeout_seconds");
+}
+
+TEST(ConfigTest, RejectsRetryDelayAboveRange)
+{
+    expect_rejects(with_value("client", "rate_limit_retry_delay_ms", 60001), "client.rate_limit_retry_delay_ms");
+}
+
+TEST(ConfigTest, RejectsMaxRetriesAboveRange)
+{
+    expect_rejects(with_value("client", "max_retries", 11), "client.max_retries");
+}
+
+TEST(ConfigTest, RejectsThreadPoolSizeAboveRange)
+{
+    expect_rejects(with_value("server", "thread_pool_size", 257), "server.thread_pool_size");
+}
+
+TEST(ConfigTest, RejectsPortAboveMaximum)
+{
+    expect_rejects(with_value("server", "http_port", 70000), "server.http_port");
+}
+
+TEST(ConfigTest, RejectsPrivilegedPort)
+{
+    expect_rejects(with_value("server", "http_port", 80), "server.http_port");
+}
+
+TEST(ConfigTest, RejectsZeroHttpPort)
+{
+    // Port 0 used to select stdio mode. The stdio transport is gone and every
+    // bound is positive, so 0 is rejected like any other out-of-range value.
+    expect_rejects(with_value("server", "http_port", 0), "server.http_port");
+}
+
+TEST(ConfigTest, RejectsZeroMaxRetries)
+{
+    expect_rejects(with_value("client", "max_retries", 0), "client.max_retries");
+}
+
+TEST(ConfigTest, RejectsPortBelowPrivilegedFloor)
+{
+    expect_rejects(with_value("server", "http_port", 1023), "server.http_port");
+}
+
+// ── Negative values ──────────────────────────────────────────────────────────
+//
+// A negative number is not rejected when it is read into a size_t: it wraps to
+// a huge value. Only the upper bound of each range catches it, which is why
+// every unsigned field needs one.
+
+TEST(ConfigTest, RejectsNegativeTtl)
+{
+    expect_rejects(with_value("cache", "default_ttl_seconds", -5), "cache.default_ttl_seconds");
+}
+
+TEST(ConfigTest, RejectsNegativeMaxSizeMb)
+{
+    expect_rejects(with_value("cache", "max_size_mb", -1), "cache.max_size_mb");
+}
+
+TEST(ConfigTest, RejectsNegativeTimeoutSeconds)
+{
+    // Regression: with a lower-bound-only check this wrapped to a huge timeout
+    // and passed.
+    expect_rejects(with_value("client", "timeout_seconds", -5), "client.timeout_seconds");
+}
+
+TEST(ConfigTest, RejectsNegativeRetryDelayMs)
+{
+    // Regression: this exact value was accepted and the server started anyway.
+    expect_rejects(with_value("client", "rate_limit_retry_delay_ms", -100), "client.rate_limit_retry_delay_ms");
+}
+
+TEST(ConfigTest, RejectsNegativeMaxRetries)
+{
+    expect_rejects(with_value("client", "max_retries", -1), "client.max_retries");
+}
+
+TEST(ConfigTest, RejectsNegativeThreadPoolSize)
+{
+    expect_rejects(with_value("server", "thread_pool_size", -1), "server.thread_pool_size");
+}
+
+TEST(ConfigTest, RejectsNegativeHttpPort)
+{
+    expect_rejects(with_value("server", "http_port", -1), "server.http_port");
+}

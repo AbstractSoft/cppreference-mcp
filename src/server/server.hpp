@@ -13,8 +13,8 @@
 #include "config/config.hpp"
 #include "protocol.hpp"
 
-#include <httplib.h>
 #include "thread_pool.hpp"
+#include <httplib.h>
 
 namespace cppreference::server
 {

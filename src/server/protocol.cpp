@@ -1,6 +1,7 @@
 #include "protocol.hpp"
 
 #include <format>
+#include <string_view>
 #include <utility>
 
 namespace cppreference::server
@@ -9,6 +10,11 @@ namespace cppreference::server
     {
         constexpr const char* server_name = "cppreference-mcp";
         constexpr const char* server_version = "1.0.0";
+
+        constexpr const char* tool_name = "cppreference-lookup";
+
+        constexpr const char* server_instructions =
+            "Use the cppreference-lookup tool to fetch C++ documentation from cppreference.com.";
 
         nlohmann::json server_info()
         {
@@ -33,11 +39,51 @@ namespace cppreference::server
                 {"jsonrpc", "2.0"}, {"id", id}, {"result", std::move(result)}
             };
         }
+
+        // Modern-only fields a legacy client must not see.
+        void strip_modern_fields(nlohmann::json& result)
+        {
+            result.erase("resultType");
+            result.erase("ttlMs");
+            result.erase("cacheScope");
+            result.erase("_meta");
+        }
+
+        bool is_supported_legacy_version(std::string_view version)
+        {
+            for (const auto* supported : legacy_protocol_versions)
+            {
+                if (version == supported)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Every revision this server speaks, newest first: used to answer
+        // UnsupportedProtocolVersionError, where listing the legacy revisions
+        // lets a dual-era client fall back instead of giving up.
+        nlohmann::json supported_versions()
+        {
+            nlohmann::json versions = nlohmann::json::array({mcp_protocol_version});
+            for (const auto* legacy : legacy_protocol_versions)
+            {
+                versions.push_back(legacy);
+            }
+            return versions;
+        }
     } // namespace
 
     Protocol::Protocol(ToolCallHandler tool_call)
         : tool_call_{std::move(tool_call)}
     {
+    }
+
+    bool carries_modern_meta(const nlohmann::json& params)
+    {
+        return params.is_object() && params.contains("_meta") && params["_meta"].is_object() &&
+               params["_meta"].contains(meta_protocol_version);
     }
 
     nlohmann::json Protocol::result_meta()
@@ -48,6 +94,32 @@ namespace cppreference::server
         };
     }
 
+    nlohmann::json Protocol::tools_array()
+    {
+        return nlohmann::json::array({
+            nlohmann::json{
+                {"name", tool_name},
+                {"title", "C++ Reference Lookup"},
+                {"description", "Search cppreference.com for C++ documentation"},
+                {
+                    "inputSchema", nlohmann::json{
+                        {"type", "object"},
+                        {
+                            "properties", nlohmann::json{
+                                {"query", nlohmann::json{
+                                    {"type", "string"},
+                                    {"description", "C++ symbol or keyword"}
+                                }}
+                            }
+                        },
+                        {"required", nlohmann::json::array({"query"})},
+                        {"additionalProperties", false}
+                    }
+                }
+            }
+        });
+    }
+
     nlohmann::json Protocol::discover_result()
     {
         return nlohmann::json{
@@ -56,8 +128,7 @@ namespace cppreference::server
             {"capabilities", nlohmann::json{{"tools", nlohmann::json{{"listChanged", false}}}}},
             {"ttlMs", 0},
             {"cacheScope", "private"},
-            {"instructions",
-             "Use the cppreference-lookup tool to fetch C++ documentation from cppreference.com."},
+            {"instructions", server_instructions},
             {"_meta", result_meta()}
         };
     }
@@ -65,30 +136,7 @@ namespace cppreference::server
     nlohmann::json Protocol::list_tools_result()
     {
         return nlohmann::json{
-            {
-                "tools", nlohmann::json::array({
-                    nlohmann::json{
-                        {"name", "cppreference-lookup"},
-                        {"title", "C++ Reference Lookup"},
-                        {"description", "Search cppreference.com for C++ documentation"},
-                        {
-                            "inputSchema", nlohmann::json{
-                                {"type", "object"},
-                                {
-                                    "properties", nlohmann::json{
-                                        {"query", nlohmann::json{
-                                            {"type", "string"},
-                                            {"description", "C++ symbol or keyword"}
-                                        }}
-                                    }
-                                },
-                                {"required", nlohmann::json::array({"query"})},
-                                {"additionalProperties", false}
-                            }
-                        }
-                    }
-                })
-            },
+            {"tools", tools_array()},
             {"resultType", "complete"},
             {"ttlMs", 0},
             {"cacheScope", "private"},
@@ -96,28 +144,46 @@ namespace cppreference::server
         };
     }
 
-    std::optional<nlohmann::json> Protocol::handle_request(const nlohmann::json& request,
-                                                           const RequestContext& ctx) const
+    nlohmann::json Protocol::initialize_result(const std::string& protocol_version)
+    {
+        return nlohmann::json{
+            {"protocolVersion", protocol_version},
+            {"capabilities", nlohmann::json{{"tools", nlohmann::json{{"listChanged", false}}}}},
+            {"serverInfo", server_info()},
+            {"instructions", server_instructions}
+        };
+    }
+
+    std::optional<ProtocolResponse> Protocol::handle_request(const nlohmann::json& request,
+                                                            const RequestContext& ctx) const
     {
         if (!request.is_object())
         {
-            return error_response(nullptr, -32600,
-                                  "Invalid Request: body must be a single JSON-RPC request object");
+            return ProtocolResponse{
+                error_response(nullptr, -32600,
+                               "Invalid Request: body must be a single JSON-RPC request object"),
+                Era::Legacy
+            };
         }
 
         if (!request.contains("jsonrpc") || !request["jsonrpc"].is_string() ||
             request["jsonrpc"].get<std::string>() != "2.0")
         {
             const auto id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
-            return error_response(id, -32600, "Invalid Request: jsonrpc must be \"2.0\"");
+            return ProtocolResponse{
+                error_response(id, -32600, "Invalid Request: jsonrpc must be \"2.0\""),
+                Era::Legacy
+            };
         }
 
         if (!request.contains("method") || !request["method"].is_string() ||
             request["method"].get<std::string>().empty())
         {
             const auto id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
-            return error_response(id, -32600,
-                                  "Invalid Request: method must be a non-empty string");
+            return ProtocolResponse{
+                error_response(id, -32600, "Invalid Request: method must be a non-empty string"),
+                Era::Legacy
+            };
         }
 
         const auto request_id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
@@ -136,28 +202,43 @@ namespace cppreference::server
         {
             if (!request["params"].is_object())
             {
-                return error_response(request_id, -32602,
-                                      "Invalid params: params must be an object");
+                return ProtocolResponse{
+                    error_response(request_id, -32602, "Invalid params: params must be an object"),
+                    Era::Legacy
+                };
             }
             params = request["params"];
         }
 
-        // Every 2026-07-28 request carries its protocol version, identity and
-        // capabilities in params._meta.
-        if (!params.contains("_meta") || !params["_meta"].is_object())
+        // The presence of a protocol version in params._meta is what separates
+        // a modern request from a handshake-era one.
+        if (carries_modern_meta(params))
         {
-            return error_response(request_id, -32602,
-                                  "Invalid params: params._meta is required and must be an object");
+            return handle_modern(request_id, method, params, ctx);
         }
 
+        return handle_legacy(request_id, method, params);
+    }
+
+    std::optional<ProtocolResponse> Protocol::handle_modern(
+        const nlohmann::json& request_id, const std::string& method,
+        const nlohmann::json& params, const RequestContext& ctx) const
+    {
+        const auto wrap = [](nlohmann::json body)
+        {
+            return ProtocolResponse{std::move(body), Era::Modern};
+        };
+
+        // Every 2026-07-28 request carries its protocol version, identity and
+        // capabilities in params._meta.
         const auto& meta = params["_meta"];
 
-        if (!meta.contains(meta_protocol_version) || !meta[meta_protocol_version].is_string())
+        if (!meta[meta_protocol_version].is_string())
         {
-            return error_response(
+            return wrap(error_response(
                 request_id, -32602,
-                std::format("Invalid params: params._meta.{} is required and must be a string",
-                            meta_protocol_version));
+                std::format("Invalid params: params._meta.{} must be a string",
+                            meta_protocol_version)));
         }
 
         const std::string body_version = meta[meta_protocol_version].get<std::string>();
@@ -166,51 +247,51 @@ namespace cppreference::server
         {
             if (ctx.protocol_version.empty())
             {
-                return error_response(request_id, error_header_mismatch,
-                                      "Header mismatch: MCP-Protocol-Version header is required");
+                return wrap(error_response(request_id, error_header_mismatch,
+                                           "Header mismatch: MCP-Protocol-Version header is required"));
             }
             if (ctx.protocol_version != body_version)
             {
-                return error_response(
+                return wrap(error_response(
                     request_id, error_header_mismatch,
-                    "Header mismatch: MCP-Protocol-Version header does not match params._meta");
+                    "Header mismatch: MCP-Protocol-Version header does not match params._meta"));
             }
         }
 
         if (body_version != mcp_protocol_version)
         {
-            return error_response(
+            return wrap(error_response(
                 request_id, error_unsupported_protocol_version, "Unsupported protocol version",
                 nlohmann::json{
-                    {"supported", nlohmann::json::array({mcp_protocol_version})},
+                    {"supported", supported_versions()},
                     {"requested", body_version}
-                });
+                }));
         }
 
         if (!meta.contains(meta_client_info) || !meta[meta_client_info].is_object())
         {
-            return error_response(
+            return wrap(error_response(
                 request_id, -32602,
                 std::format("Invalid params: params._meta.{} is required and must be an object",
-                            meta_client_info));
+                            meta_client_info)));
         }
 
         if (!meta.contains(meta_client_capabilities) ||
             !meta[meta_client_capabilities].is_object())
         {
-            return error_response(
+            return wrap(error_response(
                 request_id, -32602,
                 std::format("Invalid params: params._meta.{} is required and must be an object",
-                            meta_client_capabilities));
+                            meta_client_capabilities)));
         }
 
         if (ctx.http)
         {
             if (ctx.method.empty() || ctx.method != method)
             {
-                return error_response(
+                return wrap(error_response(
                     request_id, error_header_mismatch,
-                    "Header mismatch: Mcp-Method header is required and must match the body method");
+                    "Header mismatch: Mcp-Method header is required and must match the body method"));
             }
 
             if (method == "tools/call")
@@ -221,82 +302,172 @@ namespace cppreference::server
                         : std::string{};
                 if (ctx.name.empty() || ctx.name != name)
                 {
-                    return error_response(
+                    return wrap(error_response(
                         request_id, error_header_mismatch,
-                        "Header mismatch: Mcp-Name header is required and must match params.name");
+                        "Header mismatch: Mcp-Name header is required and must match params.name"));
                 }
             }
         }
 
         if (method == "initialize")
         {
-            return error_response(
+            return wrap(error_response(
                 request_id, -32601,
-                "Method not found. This server implements the 2026-07-28 stateless protocol; "
-                "send server/discover instead of initialize.");
+                "Method not found. This server implements the 2026-07-28 stateless protocol "
+                "alongside legacy handshakes; send server/discover instead of initialize with "
+                "modern _meta."));
         }
 
         if (method == "server/discover")
         {
-            return result_response(request_id, discover_result());
+            return wrap(result_response(request_id, discover_result()));
         }
 
         if (method == "tools/list")
         {
-            return result_response(request_id, list_tools_result());
+            return wrap(result_response(request_id, list_tools_result()));
+        }
+
+        if (method == "ping")
+        {
+            return wrap(result_response(request_id, nlohmann::json::object()));
         }
 
         if (method == "tools/call")
         {
-            if (!params.contains("name") || !params["name"].is_string() ||
-                params["name"].get<std::string>().empty())
+            auto validated = validate_tools_call(request_id, params, Era::Modern);
+            if (validated.has_value())
             {
-                return error_response(request_id, -32602,
-                                      "Invalid params: params.name must be a non-empty string");
-            }
-
-            const auto tool_name = params["name"].get<std::string>();
-            if (tool_name != "cppreference-lookup")
-            {
-                return error_response(request_id, -32602,
-                                      std::format("Invalid params: unknown tool {}", tool_name));
-            }
-
-            if (params.contains("arguments") && !params["arguments"].is_object())
-            {
-                return error_response(request_id, -32602,
-                                      "Invalid params: arguments must be an object");
-            }
-
-            const auto arguments = params.value("arguments", nlohmann::json::object());
-            if (!arguments.contains("query") || !arguments["query"].is_string() ||
-                arguments["query"].get<std::string>().empty())
-            {
-                return error_response(
-                    request_id, -32602,
-                    "Invalid params: arguments.query must be a non-empty string");
+                return validated;
             }
 
             try
             {
-                return result_response(request_id, tool_call_(params));
+                return wrap(result_response(request_id, tool_call_(params)));
             }
             catch (const std::exception& e)
             {
-                return error_response(request_id, -32603,
-                                      std::string{"Tool execution error: "} + e.what());
+                return wrap(error_response(request_id, -32603,
+                                           std::string{"Tool execution error: "} + e.what()));
             }
         }
 
-        return error_response(request_id, -32601, std::format("Method not found: {}", method));
+        return wrap(error_response(request_id, -32601, std::format("Method not found: {}", method)));
     }
 
-    int http_status_for(const nlohmann::json& response)
+    std::optional<ProtocolResponse> Protocol::handle_legacy(
+        const nlohmann::json& request_id, const std::string& method,
+        const nlohmann::json& params) const
+    {
+        const auto wrap = [](nlohmann::json body)
+        {
+            return ProtocolResponse{std::move(body), Era::Legacy};
+        };
+
+        if (method == "initialize")
+        {
+            if (!params.contains("protocolVersion") || !params["protocolVersion"].is_string())
+            {
+                return wrap(error_response(request_id, -32602,
+                                           "Invalid params: protocolVersion must be a string"));
+            }
+
+            // The legacy era negotiates by answering with a revision the
+            // server speaks rather than rejecting the request.
+            const std::string requested = params["protocolVersion"].get<std::string>();
+            const std::string negotiated = is_supported_legacy_version(requested)
+                                               ? requested
+                                               : legacy_protocol_versions[0];
+
+            return wrap(result_response(request_id, initialize_result(negotiated)));
+        }
+
+        if (method == "tools/list")
+        {
+            return wrap(result_response(request_id, nlohmann::json{{"tools", tools_array()}}));
+        }
+
+        if (method == "ping")
+        {
+            return wrap(result_response(request_id, nlohmann::json::object()));
+        }
+
+        if (method == "tools/call")
+        {
+            auto validated = validate_tools_call(request_id, params, Era::Legacy);
+            if (validated.has_value())
+            {
+                return validated;
+            }
+
+            try
+            {
+                nlohmann::json result = tool_call_(params);
+                strip_modern_fields(result);
+                return wrap(result_response(request_id, std::move(result)));
+            }
+            catch (const std::exception& e)
+            {
+                return wrap(error_response(request_id, -32603,
+                                           std::string{"Tool execution error: "} + e.what()));
+            }
+        }
+
+        // Anything else — including server/discover — is unknown in this era.
+        return wrap(error_response(request_id, -32601, std::format("Method not found: {}", method)));
+    }
+
+    std::optional<ProtocolResponse> Protocol::validate_tools_call(
+        const nlohmann::json& request_id, const nlohmann::json& params, Era era) const
+    {
+        const auto invalid = [era, &request_id](const std::string& message)
+        {
+            return ProtocolResponse{error_response(request_id, -32602, message), era};
+        };
+
+        if (!params.contains("name") || !params["name"].is_string() ||
+            params["name"].get<std::string>().empty())
+        {
+            return invalid("Invalid params: params.name must be a non-empty string");
+        }
+
+        const auto called_tool = params["name"].get<std::string>();
+        if (called_tool != tool_name)
+        {
+            return invalid(std::format("Invalid params: unknown tool {}", called_tool));
+        }
+
+        if (params.contains("arguments") && !params["arguments"].is_object())
+        {
+            return invalid("Invalid params: arguments must be an object");
+        }
+
+        const auto arguments = params.value("arguments", nlohmann::json::object());
+        if (!arguments.contains("query") || !arguments["query"].is_string() ||
+            arguments["query"].get<std::string>().empty())
+        {
+            return invalid("Invalid params: arguments.query must be a non-empty string");
+        }
+
+        return std::nullopt;
+    }
+
+    int http_status_for(const nlohmann::json& response, Era era)
     {
         if (!response.is_object() || !response.contains("error") ||
             !response["error"].is_object())
         {
             return 200;
+        }
+
+        // Handshake-era clients treat any non-2xx reply as a transport failure
+        // and never read the JSON-RPC error body, so semantic errors travel
+        // with a 200 status. Messages that do not follow JSON-RPC at all still
+        // answer with 400, as the legacy Streamable HTTP rules require.
+        if (era == Era::Legacy)
+        {
+            const int framing_code = response["error"].value("code", -32603);
+            return (framing_code == -32700 || framing_code == -32600) ? 400 : 200;
         }
 
         switch (response["error"].value("code", -32603))
