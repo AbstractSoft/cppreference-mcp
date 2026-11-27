@@ -119,6 +119,13 @@ file(GLOB _gumbo_c_files "${gumbo_SOURCE_DIR}/src/*.c")
 add_library(gumbo STATIC ${_gumbo_c_files})
 target_include_directories(gumbo PUBLIC "${gumbo_SOURCE_DIR}/src")
 set_target_properties(gumbo PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+# gumbo 0.13.2 keeps enums in a void*-typed vector and casts them back out
+# (error.c:82, parser.c:750), which LLVM reports as
+# -Wvoid-pointer-to-enum-cast. The sources are upstream, so the diagnostic is
+# disabled for this target only; our own TUs keep the full warning set.
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    target_compile_options(gumbo PRIVATE -Wno-void-pointer-to-enum-cast)
+endif()
 
 FetchContent_Declare(
         html_md
@@ -200,6 +207,13 @@ if(BUILD_TESTS)
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
+
+    # gtest-all.cc trips -Wcharacter-conversion (char8_t to char32_t in
+    # gtest-printers.h) on LLVM 20+. Scoped to the dependency target so the
+    # project's own warnings stay enabled.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(gtest PRIVATE -Wno-character-conversion)
+    endif()
 
     add_executable(cppreference-mcp-tests
         tests/parser_tests.cpp
