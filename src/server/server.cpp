@@ -440,7 +440,19 @@ namespace cppreference::server
         else
         {
             title = query_to_title(query);
-            log_message((std::string{"Search unavailable, using fallback title: "} + title).c_str());
+            if (retries > 0)
+            {
+                log_message((std::string{"Search failed for \""} + search_query +
+                             "\" after " + std::to_string(retries) +
+                             " retries, using fallback title: " + title)
+                                .c_str());
+            }
+            else
+            {
+                log_message((std::string{"No search results for \""} + search_query +
+                             "\", using fallback title: " + title)
+                                .c_str());
+            }
         }
 
         std::string content;
