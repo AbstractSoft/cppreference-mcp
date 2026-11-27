@@ -28,34 +28,6 @@ namespace cppreference::parser
         "Utilities"
     };
 
-    // Relevant section headings (from end of page)
-    static const std::vector<std::string> relevant_section_keywords = {
-        "Example",
-        "Defect reports",
-        "Notes",
-        "Template parameters",
-        "Specializations",
-        "Member functions",
-        "Non-member functions",
-        "Member types",
-        "Non-member functions",
-        "Helper types",
-        "Template parameters",
-        "Possible implementation",
-        "Complexity",
-        "Exceptions",
-        "Constants",
-        "Object lifetime",
-        "Standard library",
-        "Deduction guides",
-        "Iterator invalidation",
-        "Nested types",
-        "Data members",
-        "Storage",
-        "Aliases",
-        "Type requirements"
-    };
-
     struct Section
     {
         size_t start_line;
@@ -85,20 +57,6 @@ namespace cppreference::parser
         std::string lower_heading = to_lower(heading);
 
         for (const auto& keyword : noise_section_keywords)
-        {
-            if (lower_heading.find(to_lower(keyword)) != std::string::npos)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static bool is_relevant_section(const std::string& heading)
-    {
-        std::string lower_heading = to_lower(heading);
-
-        for (const auto& keyword : relevant_section_keywords)
         {
             if (lower_heading.find(to_lower(keyword)) != std::string::npos)
             {

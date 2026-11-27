@@ -11,6 +11,7 @@
 #include "cache/cache.hpp"
 #include "client/client.hpp"
 #include "config/config.hpp"
+#include "protocol.hpp"
 
 #include <httplib.h>
 #include "thread_pool.hpp"
@@ -29,7 +30,6 @@ namespace cppreference::server
         void shutdown();
 
     private:
-        nlohmann::json handle_request(const nlohmann::json& request);
         void handle_http_request(const httplib::Request& req, httplib::Response& res);
         nlohmann::json handle_tools_call_sync(const nlohmann::json& params);
         void log_message(const char* message);
@@ -38,6 +38,7 @@ namespace cppreference::server
         client::Client client_;
         cache::Cache cache_;
         ThreadPool pool_;
+        Protocol protocol_;
 
         std::unique_ptr<httplib::Server> http_server_;
         std::mutex log_mutex_;

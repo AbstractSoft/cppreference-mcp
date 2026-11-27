@@ -30,6 +30,11 @@ TEST(ParserTest, FixUrls_LinkWithFragment) {
     EXPECT_EQ(result, "[sec](<https://www.cppreference.com/cpp/container/vector#Member_functions>)");
 }
 
+TEST(ParserTest, FixUrls_NonRelativeTargetUntouched) {
+    auto result = fix_urls("[a](<relative-target>)");
+    EXPECT_EQ(result, "[a](<relative-target>)");
+}
+
 // ── fix_cpp_spacing ─────────────────────────────────────────────────────────
 
 TEST(ParserTest, FixCppSpacing_InsertsSpaceBeforeUppercase) {
@@ -87,6 +92,11 @@ TEST(ParserTest, FixCppSpacing_KeywordAfterSpace) {
     EXPECT_EQ(result, "a class Foo b");
 }
 
+TEST(ParserTest, FixCppSpacing_DoesNotSplitMidWord) {
+    EXPECT_EQ(fix_cpp_spacing("myclassFoo"), "myclassFoo");
+    EXPECT_EQ(fix_cpp_spacing("reusingFoo"), "reusingFoo");
+}
+
 // ── fix_mathjax ─────────────────────────────────────────────────────────────
 
 TEST(ParserTest, FixMathjax_RemovesScriptsizePattern) {
@@ -111,6 +121,31 @@ TEST(ParserTest, FixMathjax_NoLaTeX) {
     EXPECT_EQ(result, "plain text without any latex");
 }
 
+TEST(ParserTest, FixMathjax_DropsStandaloneLatexLine) {
+    auto result = fix_mathjax("\\\\(\\\\scriptsize O\\\\)");
+    EXPECT_TRUE(result.empty());
+}
+
+TEST(ParserTest, FixMathjax_DropsStandaloneLatexLineWithSpaces) {
+    auto result = fix_mathjax("\\\\(\\\\scriptsize O(N) \\\\)");
+    EXPECT_TRUE(result.empty());
+}
+
+TEST(ParserTest, FixMathjax_RemovesInlineLatexAndTrailingSpace) {
+    auto result = fix_mathjax("\\\\(\\\\scriptsize X\\\\) text");
+    EXPECT_EQ(result, "text");
+}
+
+TEST(ParserTest, FixMathjax_JoinsSplitParenthesis) {
+    auto result = fix_mathjax("O(N2\n)");
+    EXPECT_EQ(result, "O(N2)");
+}
+
+TEST(ParserTest, FixMathjax_RemovesStandaloneDelimiters) {
+    auto result = fix_mathjax("a \\\\( b \\\\) c");
+    EXPECT_EQ(result, "a  b  c");
+}
+
 // ── convert_html_to_markdown (edge cases) ───────────────────────────────────
 
 TEST(ParserTest, Convert_EmptyHtml) {
@@ -128,4 +163,163 @@ TEST(ParserTest, Convert_OnlyTitle) {
     const char* html = R"(<html><body><h1>std::test</h1></body></html>)";
     auto result = convert_html_to_markdown(html);
     EXPECT_TRUE(result.empty());
+}
+
+TEST(ParserTest, Convert_ExtractsSectionsAndTrimsNoise) {
+    const char* html = R"(
+<html><body>
+<h1>std::vector</h1>
+<h3>Template parameters</h3>
+<p>The type of the elements.</p>
+<h3>Member functions</h3>
+<table>
+<tr><th>Name</th><th>Description</th></tr>
+<tr><td>push_back</td><td>Adds an element</td></tr>
+</table>
+<h3>Example</h3>
+<pre><code>std::vector&lt;int&gt; v;</code></pre>
+<h3>See also</h3>
+<ul><li>std::array</li></ul>
+</body></html>)";
+
+    auto result = convert_html_to_markdown(html);
+
+    EXPECT_NE(result.find("# std::vector"), std::string::npos);
+    EXPECT_NE(result.find("Template parameters"), std::string::npos);
+    EXPECT_NE(result.find("push_back"), std::string::npos);
+    EXPECT_NE(result.find("std::vector<int> v;"), std::string::npos);
+    EXPECT_EQ(result.find("See also"), std::string::npos);
+    EXPECT_EQ(result.find("std::array"), std::string::npos);
+}
+
+TEST(ParserTest, Convert_RemovesNavigationNoise) {
+    const char* html = R"(
+<html><body>
+<h1>std::test</h1>
+<h3>Template parameters</h3>
+<p>Relevant text.</p>
+<h5>Navigation</h5>
+<ul>
+<li>Support us</li>
+<li>Recent changes</li>
+</ul>
+<p>In other languages</p>
+<p>[Categories]</p>
+<p>[[edit]]</p>
+<h3>Example</h3>
+<pre><code>int x;</code></pre>
+</body></html>)";
+
+    auto result = convert_html_to_markdown(html);
+
+    EXPECT_NE(result.find("Relevant text."), std::string::npos);
+    EXPECT_EQ(result.find("Support us"), std::string::npos);
+    EXPECT_EQ(result.find("Recent changes"), std::string::npos);
+    EXPECT_EQ(result.find("In other languages"), std::string::npos);
+    EXPECT_EQ(result.find("[Categories]"), std::string::npos);
+    EXPECT_EQ(result.find("[[edit]]"), std::string::npos);
+}
+
+TEST(ParserTest, Convert_RewritesRelativeLinks) {
+    const char* html = R"(
+<html><body>
+<h1>std::test</h1>
+<h3>Template parameters</h3>
+<p>See <a href="/cpp/container/vector">vector</a>.</p>
+</body></html>)";
+
+    auto result = convert_html_to_markdown(html);
+
+    EXPECT_NE(result.find("https://www.cppreference.com/cpp/container/vector"),
+              std::string::npos);
+}
+
+TEST(ParserTest, Convert_RendersListsQuotesAndTables) {
+    const char* html = R"(
+<html><body>
+<h1>Page</h1>
+<h3>Notes</h3>
+<blockquote><p>Quoted text</p></blockquote>
+<ul><li>First item</li><li>Second item</li></ul>
+<table>
+<tr><th>Key</th><th>Value</th></tr>
+<tr><td>A</td><td>B</td></tr>
+</table>
+</body></html>)";
+
+    auto result = convert_html_to_markdown(html);
+
+    EXPECT_NE(result.find("> Quoted text"), std::string::npos);
+    EXPECT_NE(result.find("- First item"), std::string::npos);
+    EXPECT_NE(result.find("| Key"), std::string::npos);
+    EXPECT_NE(result.find("| A"), std::string::npos);
+}
+
+TEST(ParserTest, Convert_TrimsTrailingNoiseSections) {
+    const char* html = R"(
+<html><body>
+<h1>Page</h1>
+<h3>Template parameters</h3>
+<p>Body.</p>
+<h3>Example</h3>
+<pre><code>int x;</code></pre>
+<h3>References</h3>
+<p>Reference text.</p>
+<h3>External links</h3>
+<p>Link text.</p>
+</body></html>)";
+
+    auto result = convert_html_to_markdown(html);
+
+    EXPECT_NE(result.find("Body."), std::string::npos);
+    EXPECT_NE(result.find("int x;"), std::string::npos);
+    EXPECT_EQ(result.find("Reference text."), std::string::npos);
+    EXPECT_EQ(result.find("Link text."), std::string::npos);
+}
+
+TEST(ParserTest, FixMathjax_DropsStandaloneLatexWithoutSpaces) {
+    auto result = fix_mathjax("\\\\(\\\\scriptsizeX\\\\)");
+    EXPECT_TRUE(result.empty());
+}
+
+TEST(ParserTest, FixMathjax_LeavesUnclosedPatternIntact) {
+    auto result = fix_mathjax(R"(before \\(\\scriptsize X)");
+    EXPECT_EQ(result, R"(before \\scriptsize X)");
+}
+
+TEST(ParserTest, Convert_FiltersNavigationTableRows) {
+    const char* html = R"(
+<html><body>
+<h1>Page</h1>
+<h3>Notes</h3>
+<table>
+<tr><td><a href="/cpp/container/vector">cpp/container/vector</a></td></tr>
+</table>
+<h3>Example</h3>
+<pre><code>int x;</code></pre>
+</body></html>)";
+
+    auto result = convert_html_to_markdown(html);
+
+    EXPECT_EQ(result.find("cpp/container/vector"), std::string::npos);
+    EXPECT_NE(result.find("int x;"), std::string::npos);
+}
+
+TEST(ParserTest, Convert_TrimsTrailingSectionWithoutRelevantContent) {
+    const char* html = R"(
+<html><body>
+<h1>Page</h1>
+<h3>Template parameters</h3>
+<p>Body.</p>
+<h3>Example</h3>
+<pre><code>int x;</code></pre>
+<h3>Notes</h3>
+<p>[Categories]</p>
+</body></html>)";
+
+    auto result = convert_html_to_markdown(html);
+
+    EXPECT_NE(result.find("Body."), std::string::npos);
+    EXPECT_NE(result.find("int x;"), std::string::npos);
+    EXPECT_EQ(result.find("Notes"), std::string::npos);
 }

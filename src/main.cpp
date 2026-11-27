@@ -37,15 +37,19 @@ std::string get_exe_dir() {
 
 int main() {
     std::string config_path = "config.json";
-    
-    auto exe_dir = get_exe_dir();
-    if (!exe_dir.empty()) {
-        auto fallback_path = exe_dir + "/config.json";
-        if (std::filesystem::exists(fallback_path)) {
-            config_path = fallback_path;
+
+    // Prefer a config in the working directory, falling back to the one next
+    // to the executable.
+    if (!std::filesystem::exists(config_path)) {
+        auto exe_dir = get_exe_dir();
+        if (!exe_dir.empty()) {
+            auto fallback_path = exe_dir + "/config.json";
+            if (std::filesystem::exists(fallback_path)) {
+                config_path = fallback_path;
+            }
         }
     }
-    
+
     try {
         if (std::filesystem::exists(config_path)) {
             cppreference::config::Config cfg{config_path};

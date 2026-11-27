@@ -60,6 +60,9 @@ FetchContent_Declare(
         GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
         GIT_TAG v0.16.0
 )
+# This project does not need Brotli. Keeping it off also avoids build failures
+# when a Homebrew upgrade leaves a stale Brotli path in the CMake cache.
+set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(cpp-httplib)
 
 # Fetch thread_pool from GitHub
@@ -138,6 +141,7 @@ add_executable(cppreference-mcp
         src/main.cpp
         src/client/client.cpp
         src/server/server.cpp
+        src/server/protocol.cpp
         src/config/config.cpp
         src/db/sqlite_db.hpp
         src/db/sqlite_db.cpp
@@ -188,6 +192,7 @@ target_compile_features(cppreference-mcp PRIVATE cxx_std_23)
 
 # Tests
 option(BUILD_TESTS "Build unit tests" OFF)
+option(ENABLE_COVERAGE "Instrument tests for code coverage" OFF)
 
 if(BUILD_TESTS)
     enable_testing()
@@ -202,11 +207,14 @@ if(BUILD_TESTS)
 
     add_executable(cppreference-mcp-tests
         tests/parser_tests.cpp
+        tests/protocol_tests.cpp
         src/parser/html_to_md.cpp
+        src/server/protocol.cpp
     )
 
     target_link_libraries(cppreference-mcp-tests PRIVATE
         GTest::gtest_main
+        nlohmann_json::nlohmann_json
         html_md
     )
 
@@ -214,6 +222,19 @@ if(BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/src
         ${html_md_SOURCE_DIR}/include
     )
+
+    if(ENABLE_COVERAGE)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(cppreference-mcp-tests PRIVATE
+                -fprofile-instr-generate -fcoverage-mapping)
+            target_link_options(cppreference-mcp-tests PRIVATE
+                -fprofile-instr-generate -fcoverage-mapping)
+        else()
+            target_compile_options(cppreference-mcp-tests PRIVATE
+                --coverage -O0 -g)
+            target_link_options(cppreference-mcp-tests PRIVATE --coverage)
+        endif()
+    endif()
 
     include(GoogleTest)
     gtest_discover_tests(cppreference-mcp-tests)

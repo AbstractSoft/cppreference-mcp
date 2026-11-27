@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <csignal>
 #include <filesystem>
-#include <format>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -11,18 +10,16 @@
 
 #include "parser/html_to_md.hpp"
 
-#include <cstdio>
 #include <memory>
-#include <sstream>
-#include <stdexcept>
 
 namespace cppreference::server
 {
     namespace
     {
-        constexpr int http_status_ok = 200;
+        constexpr int http_status_accepted = 202;
         constexpr int http_status_bad_request = 400;
         constexpr int http_status_method_not_allowed = 405;
+        constexpr int http_status_not_acceptable = 406;
         constexpr int http_status_internal_error = 500;
 
         std::string json_to_string(const nlohmann::json& j)
@@ -185,17 +182,41 @@ namespace cppreference::server
               cfg.get_cache_config().max_size_mb
           }
           , pool_{cfg.get_server_config().thread_pool_size}
+          , protocol_{
+              [this](const nlohmann::json& params) -> nlohmann::json
+              {
+                  auto future = pool_.submit([this, params]() -> nlohmann::json
+                  {
+                      try {
+                          return handle_tools_call_sync(params);
+                      } catch (const std::exception& e) {
+                          log_message((std::string{"Exception in handle_tools_call_sync: "} + e.what()).c_str());
+                          throw;
+                      }
+                  });
+
+                  auto timeout = std::chrono::seconds{
+                      config_.get_client_config().timeout_seconds * 5
+                  };
+                  if (future.wait_for(timeout) != std::future_status::ready)
+                  {
+                      return nlohmann::json{
+                          {"resultType", "complete"},
+                          {"content", nlohmann::json::array({
+                              nlohmann::json{{"type", "text"}, {"text", "Request timed out"}}
+                          })},
+                          {"isError", true},
+                          {"_meta", Protocol::result_meta()}
+                      };
+                  }
+                  return future.get();
+              }
+          }
     {
         unsigned int http_port = cfg.get_server_config().http_port;
         if (http_port > 0)
         {
             http_server_ = std::make_unique<httplib::Server>();
-
-            http_server_->set_error_handler([](const httplib::Request&, httplib::Response& res)
-            {
-                res.set_content("Internal Server Error", "text/plain");
-                res.status = http_status_internal_error;
-            });
 
             http_server_->Post("/", [this](const httplib::Request& req, httplib::Response& res)
             {
@@ -270,8 +291,13 @@ namespace cppreference::server
                 try
                 {
                     auto request = nlohmann::json::parse(line);
-                    nlohmann::json response = handle_request(request);
-                    std::cout << json_to_string(response) << '\n';
+                    auto response = protocol_.handle_request(request, RequestContext{});
+                    if (!response.has_value())
+                    {
+                        // JSON-RPC notifications never receive a response.
+                        continue;
+                    }
+                    std::cout << json_to_string(*response) << '\n';
                     std::cout.flush();
                 }
                 catch (const nlohmann::json::parse_error& /*e*/)
@@ -292,137 +318,25 @@ namespace cppreference::server
         }
     }
 
-    nlohmann::json Server::handle_request(const nlohmann::json& request)
-    {
-        nlohmann::json response{};
-        response["jsonrpc"] = "2.0";
-
-        if (!request.is_object())
-        {
-            response["error"] = {{"code", -32700}, {"message", "Invalid request"}};
-            response["id"] = nullptr;
-            return response;
-        }
-
-        if (!request.contains("jsonrpc") || request["jsonrpc"] != "2.0")
-        {
-            response["error"] = {{"code", -32600}, {"message", "Invalid JSON-RPC version"}};
-            response["id"] = request.contains("id") ? request["id"] : nullptr;
-            return response;
-        }
-
-        auto request_id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
-        response["id"] = request_id;
-
-        if (!request.contains("method") || !request["method"].is_string())
-        {
-            response["error"] = {{"code", -32601}, {"message", "Method not found"}};
-            return response;
-        }
-
-        std::string method = request["method"].get<std::string>();
-        auto params = request.value("params", nlohmann::json::object());
-
-        if (method == "initialize")
-        {
-            response["result"] = {
-                {"resultType", "complete"},
-                {"protocolVersion", "2026-07-28"},
-                {
-                    "capabilities", {
-                        {"tools", {{"listChanged", false}}}
-                    }
-                },
-                {
-                    "serverInfo", {
-                        {"name", "cppreference-mcp"},
-                        {"version", "1.0.0"}
-                    }
-                }
-            };
-        }
-        else if (method == "tools/list")
-        {
-            response["result"] = {
-                {"resultType", "complete"},
-                {
-                    "tools", {
-                        {
-                            {"name", "cppreference-lookup"},
-                            {"title", "C++ Reference Lookup"},
-                            {"description", "Search cppreference.com for C++ documentation"},
-                            {
-                                "inputSchema", {
-                                    {"type", "object"},
-                                    {
-                                        "properties", {
-                                            {"query", {{"type", "string"}, {"description", "C++ symbol or keyword"}}}
-                                        }
-                                    },
-                                    {"required", {"query"}}
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-        }
-        else if (method == "tools/call")
-        {
-            auto tool_name = params.value("name", "");
-            if (tool_name != "cppreference-lookup")
-            {
-                response["error"] = {{"code", -32602}, {"message", std::format("Unknown tool: {}", tool_name)}};
-                return response;
-            }
-
-            try
-            {
-                auto future = pool_.submit([this, params]() -> nlohmann::json
-                {
-                    try {
-                        return handle_tools_call_sync(params);
-                    } catch (const std::exception& e) {
-                        log_message((std::string{"Exception in handle_tools_call_sync: "} + e.what()).c_str());
-                        throw;
-                    }
-                });
-
-                auto timeout = std::chrono::seconds{config_.get_client_config().timeout_seconds * 5};
-                if (future.wait_for(timeout) != std::future_status::ready)
-                {
-                    response["result"] = {
-                        {"resultType", "complete"},
-                        {"content", {{{"type", "text"}, {"text", "Request timed out"}}}},
-                        {"isError", true}
-                    };
-                }
-                else
-                {
-                    response["result"] = future.get();
-                }
-            }
-            catch (const std::exception& e)
-            {
-                response["error"] = {
-                    {"code", -32603}, {"message", (std::string{"Thread pool error: "} + e.what()).c_str()}
-                };
-            }
-        }
-        else
-        {
-            response["error"] = {{"code", -32601}, {"message", std::format("Method not found: {}", method)}};
-        }
-
-        return response;
-    }
-
     void Server::handle_http_request(const httplib::Request& req, httplib::Response& res)
     {
         if (req.method != "POST")
         {
             res.set_content("Method Not Allowed", "text/plain");
             res.status = http_status_method_not_allowed;
+            return;
+        }
+
+        // Streamable HTTP clients must accept both response encodings.
+        const std::string accept =
+            req.has_header("Accept") ? req.get_header_value("Accept") : std::string{};
+        if (accept.find("application/json") == std::string::npos ||
+            accept.find("text/event-stream") == std::string::npos)
+        {
+            res.set_content(
+                R"({"error":"not acceptable","detail":"POST requires Accept: application/json, text/event-stream"})",
+                "application/json");
+            res.status = http_status_not_acceptable;
             return;
         }
 
@@ -439,13 +353,10 @@ namespace cppreference::server
             return;
         }
 
+        nlohmann::json request;
         try
         {
-            nlohmann::json request = nlohmann::json::parse(req.body);
-            nlohmann::json response = handle_request(request);
-
-            res.set_content(json_to_string(response), "application/json");
-            res.status = http_status_ok;
+            request = nlohmann::json::parse(req.body);
         }
         catch (const nlohmann::json::parse_error& e)
         {
@@ -456,6 +367,7 @@ namespace cppreference::server
             };
             res.set_content(json_to_string(error), "application/json");
             res.status = http_status_bad_request;
+            return;
         }
         catch (const std::exception& e)
         {
@@ -466,7 +378,27 @@ namespace cppreference::server
             };
             res.set_content(json_to_string(error), "application/json");
             res.status = http_status_internal_error;
+            return;
         }
+
+        RequestContext ctx;
+        ctx.http = true;
+        ctx.protocol_version = req.has_header("MCP-Protocol-Version")
+                                   ? req.get_header_value("MCP-Protocol-Version")
+                                   : std::string{};
+        ctx.method = req.has_header("Mcp-Method") ? req.get_header_value("Mcp-Method") : std::string{};
+        ctx.name = req.has_header("Mcp-Name") ? req.get_header_value("Mcp-Name") : std::string{};
+
+        auto response = protocol_.handle_request(request, ctx);
+        if (!response.has_value())
+        {
+            // Notifications are accepted without a body.
+            res.status = http_status_accepted;
+            return;
+        }
+
+        res.set_content(json_to_string(*response), "application/json");
+        res.status = http_status_for(*response);
     }
 
     nlohmann::json Server::handle_tools_call_sync(const nlohmann::json& params)
@@ -478,8 +410,11 @@ namespace cppreference::server
         {
             return nlohmann::json{
                 {"resultType", "complete"},
-                {"content", {{{"type", "text"}, {"text", "Missing 'query' parameter"}}}},
-                {"isError", true}
+                {"content", nlohmann::json::array({
+                    nlohmann::json{{"type", "text"}, {"text", "Missing 'query' parameter"}}
+                })},
+                {"isError", true},
+                {"_meta", Protocol::result_meta()}
             };
         }
 
@@ -574,8 +509,11 @@ namespace cppreference::server
         bool is_error = (content == "No documentation found.");
         return nlohmann::json{
             {"resultType", "complete"},
-            {"content", {{{"type", "text"}, {"text", content}}}},
-            {"isError", is_error}
+            {"content", nlohmann::json::array({
+                nlohmann::json{{"type", "text"}, {"text", content}}
+            })},
+            {"isError", is_error},
+            {"_meta", Protocol::result_meta()}
         };
     }
 
