@@ -113,13 +113,26 @@ namespace cppreference::config
                               setting.key);
             }
         }
+        // Shared by both Config constructors once a document exists: read the four
+        // sections, then validate every value the read produced. A free function
+        // rather than a private member, so that config.hpp never names the
+        // configuration library at all.
+        void load_and_validate(const configuration::Configuration& cfg, ApplicationConfig& out)
+        {
+            out.cache = cfg.get<CacheConfig>("cache");
+            out.client = cfg.get<ClientConfig>("client");
+            out.content = cfg.get<ContentConfig>("content");
+            out.server = cfg.get<ServerConfig>("server");
+
+            apply_ranges(cfg);
+        }
     } // namespace
 
     Config::Config(const std::string_view config_path)
     {
         configuration::Configuration cfg{std::string{config_path}};
         apply_defaults(cfg);
-        load_and_validate(cfg);
+        load_and_validate(cfg, app_config_);
     }
 
     Config::Config(const DefaultsOnly)
@@ -129,16 +142,6 @@ namespace cppreference::config
         // here the way a named path can.
         configuration::Configuration cfg;
         apply_defaults(cfg);
-        load_and_validate(cfg);
-    }
-
-    void Config::load_and_validate(const configuration::Configuration& cfg)
-    {
-        app_config_.cache = cfg.get<CacheConfig>("cache");
-        app_config_.client = cfg.get<ClientConfig>("client");
-        app_config_.content = cfg.get<ContentConfig>("content");
-        app_config_.server = cfg.get<ServerConfig>("server");
-
-        apply_ranges(cfg);
+        load_and_validate(cfg, app_config_);
     }
 } // namespace cppreference::config

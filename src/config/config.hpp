@@ -6,11 +6,6 @@
 #include "application_config.hpp"
 #include "defaults_only.hpp"
 
-namespace configuration
-{
-    class Configuration;
-} // namespace configuration
-
 namespace cppreference::config
 {
     // Loads config.json into ApplicationConfig and validates every value it read.
@@ -19,6 +14,10 @@ namespace cppreference::config
     // cache_config.hpp, client_config.hpp, content_config.hpp, server_config.hpp,
     // application_config.hpp -- and carry no default values: those are in
     // config.cpp, next to the bounds they must satisfy.
+    //
+    // This header deliberately names no type from the configuration library, and
+    // no nlohmann type either: how the document is read is config.cpp's business,
+    // so the four files that include this one do not have to know it exists.
     class Config
     {
     public:
@@ -42,10 +41,6 @@ namespace cppreference::config
         [[nodiscard]] const ServerConfig& get_server_config() const { return app_config_.server; }
 
     private:
-        // Shared by both ctors once a document exists: seeds the defaults into
-        // it, reads the sections, then validates every value the read produced.
-        void load_and_validate(const configuration::Configuration& cfg);
-
         ApplicationConfig app_config_;
     };
 } // namespace cppreference::config
