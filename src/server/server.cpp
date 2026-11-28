@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 #include <unordered_map>
 
+#include "client/retry_budget.hpp"
 #include "http_policy.hpp"
 #include "http_transport.hpp"
 #include "parser/html_to_md.hpp"

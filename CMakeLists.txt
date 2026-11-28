@@ -153,14 +153,38 @@ target_link_libraries(html_md PRIVATE gumbo)
 add_executable(cppreference-mcp
         src/main.cpp
         src/client/client.cpp
+        src/client/client.hpp
+        src/client/retry_budget.hpp
         src/server/server.cpp
+        src/server/server.hpp
         src/server/protocol.cpp
+        src/server/protocol.hpp
+        src/server/era.hpp
+        src/server/request_context.hpp
+        src/server/protocol_response.hpp
+        src/server/http_policy.hpp
+        src/server/http_request_headers.hpp
+        src/server/http_verdict.hpp
         src/server/http_transport.cpp
+        src/server/http_transport.hpp
         src/config/config.cpp
+        src/config/config.hpp
+        src/config/cache_config.hpp
+        src/config/client_config.hpp
+        src/config/content_config.hpp
+        src/config/server_config.hpp
+        src/config/application_config.hpp
+        src/config/defaults_only.hpp
+        src/config/numeric_setting.hpp
+        src/db/sqlite_error.hpp
+        src/db/statement_guard.hpp
         src/db/sqlite_db.hpp
         src/db/sqlite_db.cpp
         src/cache/cache.cpp
+        src/cache/cache.hpp
+        src/parser/section.hpp
         src/parser/html_to_md.cpp
+        src/parser/html_to_md.hpp
 )
 
 target_compile_definitions(cppreference-mcp PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)

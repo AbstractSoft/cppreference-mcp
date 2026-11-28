@@ -1,4 +1,7 @@
 #include "html_to_md.hpp"
+
+#include "section.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -29,14 +32,6 @@ namespace cppreference::parser
         "Headers",
         "Macro definitions",
         "Utilities"
-    };
-
-    struct Section
-    {
-        size_t start_line;
-        size_t end_line;
-        std::string heading;
-        bool is_noise;
     };
 
     static std::string trim_string(const std::string& str)

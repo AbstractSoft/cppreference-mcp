@@ -58,38 +58,60 @@ xcrun llvm-cov report ./cppreference-mcp-tests \
 
 ```text
 src/
-├── main.cpp                  — entry point, config path resolution
-├── client/                   — cppreference.com HTTP client
-│   ├── search()              — HTML search → regex extract /cpp/ links
-│   ├── get_page_content()    — MediaWiki JSON API (unused)
-│   └── get_page_html()       — direct HTML fetch for parser
-├── server/                   — MCP JSON-RPC 2.0 server (2026-07-28)
-│   ├── protocol.cpp/hpp      — request validation and method dispatch
-│   ├── server.cpp/hpp        — HTTP transport, tool execution
-│   ├── discover_result()     — capabilities and supported versions
-│   ├── list_tools_result()   — advertise cppreference-lookup tool
-│   └── handle_tools_call_sync() — search → cache → fetch → parse
-├── parser/                   — HTML → markdown converter
-│   ├── html_to_md.cpp/hpp    — convert_html_to_markdown()
-│   │   — fix_urls(), fix_cpp_spacing(), noise filtering
-├── config/                   — JSON config file loader
-├── cache/                    — TTL-based SQLite cache wrapper
-│   ├── get()                 — query; mutex-locked, sweeps expired rows every
-│   │                          evict_check_interval calls
-│   └── put()                  — command; evicts to fit, then inserts
-├── db/                       — SQLite database layer (WAL mode), CQS interface
-│   ├── get()                  — query: SELECT ... WHERE expires_at > now
-│   ├── size_bytes()           — query: page_count * page_size
-│   ├── row_count()            — query: SELECT COUNT(*)
-│   ├── put()                  — command: INSERT OR REPLACE with TTL
-│   ├── evict_oldest()         — command: DELETE oldest rows by expires_at
-│   ├── evict_expired()        — command: DELETE WHERE expires_at <= now
-│   └── SqliteError            — thrown by any operation that could not run
-└── thread_pool/              — Async task queue (future-based)
-    ├── submit()              — template method, returns std::future
-    ├── wait_all()            — blocks until all tasks complete
-    └── wait_all_with_timeout() — waits with deadline
+├── main.cpp                  — entry point, config path resolution, defaults-only
+│                               fallback when no config.json exists
+├── client/
+│   ├── client.cpp/hpp        — cppreference.com HTTP client
+│   │                          search(), get_page_html(), get_page_content() (unused)
+│   └── retry_budget.hpp       — RetryBudget, request_budget_timeouts,
+│                                caller_wait_timeouts, fits_before_deadline()
+├── server/
+│   ├── protocol.cpp/hpp      — dual-era MCP dispatch and validation
+│   ├── era.hpp               — Era: Modern | Legacy | Unknown
+│   ├── request_context.hpp   — RequestContext: mirrored streamable-HTTP headers
+│   ├── protocol_response.hpp — ProtocolResponse: body + the era it was served under
+│   ├── http_policy.hpp       — transport admission rules (free functions only)
+│   ├── http_request_headers.hpp — RequestHeaders: what the rules inspect
+│   ├── http_verdict.hpp      — Verdict + the statuses/JSON-RPC code it can carry
+│   ├── http_transport.cpp/hpp — one JSON-RPC request over HTTP, status by era
+│   ├── server.cpp/hpp        — listener, tool execution, cache and parser wiring
+│   └── (protocol.hpp also holds the protocol constants: tool_name,
+│       mcp_protocol_version, legacy_protocol_versions, meta_* keys, error_* codes)
+├── parser/
+│   ├── html_to_md.cpp/hpp    — convert_html_to_markdown(): fix_urls(),
+│   │                          fix_mathjax(), fix_cpp_spacing(), noise filtering
+│   └── section.hpp           — Section: one markdown section and its noise flag
+├── config/
+│   ├── config.cpp/hpp        — load, seed defaults, validate; Config, and the
+│   │                          defaults table + apply_defaults()/apply_ranges()
+│   ├── cache_config.hpp      — CacheConfig
+│   ├── client_config.hpp     — ClientConfig
+│   ├── content_config.hpp    — ContentConfig
+│   ├── server_config.hpp     — ServerConfig
+│   ├── application_config.hpp — ApplicationConfig: the four sections
+│   ├── defaults_only.hpp     — DefaultsOnly tag type
+│   └── numeric_setting.hpp   — NumericSetting: key + default + range, one record
+├── cache/
+│   └── cache.cpp/hpp         — TTL cache wrapper: get() query, put() command
+└── db/
+    ├── sqlite_db.cpp/hpp     — WAL SQLite handle; queries get/size_bytes/row_count,
+    │                          commands put/evict_expired/evict_oldest
+    ├── sqlite_error.hpp      — SqliteError: operation, sqlite code, sqlite3 text
+    └── statement_guard.hpp   — detail::StatementGuard: reset and unbind on exit
 ```
+
+One struct or class per header, named for the type. Types that used to share a
+header with their users (`Era`, `RequestContext`, `ProtocolResponse`, `Verdict`,
+`RequestHeaders`, the five config sections, `Section`, `SqliteError`,
+`StatementGuard`, `RetryBudget`) are now their own files, each of which compiles
+on its own.
+
+Three deliberate exceptions: `Preparation` stays a local struct inside
+`SqliteDb::init()`, because nothing outside that function can name it;
+`ToolCallHandler` is a `using` alias for the callback `Protocol`'s constructor
+takes, so it stays in `protocol.hpp`; and `protocol.hpp` keeps the protocol
+constants (versions, `_meta` keys, error codes) beside `Protocol`, since they are
+values rather than types.
 
 Namespaces match folder structure: `cppreference::client`,
 `cppreference::server`, etc.

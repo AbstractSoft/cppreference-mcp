@@ -1,10 +1,11 @@
 #ifndef CPPREFERENCE_HTTP_POLICY_HPP
 #define CPPREFERENCE_HTTP_POLICY_HPP
 
-#include <cstdint>
-#include <nlohmann/json.hpp>
-#include <string>
+#include <cstddef>
 #include <string_view>
+
+#include "http_request_headers.hpp"
+#include "http_verdict.hpp"
 
 // Transport-level admission rules for the JSON-RPC endpoint. These are
 // deliberately free functions with no httplib dependency: the same rules run
@@ -12,51 +13,6 @@
 // unit tests.
 namespace cppreference::server::http_policy
 {
-    inline constexpr int status_ok = 200;
-    inline constexpr int status_bad_request = 400;
-    inline constexpr int status_method_not_allowed = 405;
-    inline constexpr int status_not_acceptable = 406;
-    inline constexpr int status_length_required = 411;
-    inline constexpr int status_payload_too_large = 413;
-
-    // JSON-RPC code used for transport rejections. The body still has to be a
-    // JSON-RPC error object: a client that gets a bare text body cannot tell
-    // the failure apart from a proxy error.
-    inline constexpr int invalid_request = -32600;
-
-    struct Verdict
-    {
-        bool accepted = true;
-        int status = status_ok;
-        int jsonrpc_code = 0;
-        std::string message;
-
-        explicit operator bool() const noexcept
-        {
-            return accepted;
-        }
-
-        nlohmann::json body() const
-        {
-            return nlohmann::json{
-                {"jsonrpc", "2.0"},
-                {"id", nullptr},
-                {"error", nlohmann::json{{"code", jsonrpc_code}, {"message", message}}}
-            };
-        }
-    };
-
-    struct RequestHeaders
-    {
-        std::string_view method;
-        std::string_view accept;
-        std::string_view content_type;
-        std::string_view transfer_encoding;
-        bool has_content_length = false;
-        std::uint64_t content_length = 0;
-        std::uint64_t max_body_bytes = 0;
-    };
-
     namespace detail
     {
         inline char ascii_lower(char chr)

@@ -4,33 +4,13 @@
 #include <cstdint>
 #include <optional>
 #include <sqlite3.h>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include "sqlite_error.hpp"
+
 namespace cppreference::db
 {
-    // The SQLite layer's error channel. A command that could not do its work
-    // throws this; it names the operation, carries the sqlite3 result code, and
-    // quotes sqlite3's own explanation. Absence is not an error: a lookup that
-    // found no row answers with std::nullopt, because "nothing stored" is a
-    // result rather than a failure.
-    class SqliteError : public std::runtime_error
-    {
-    public:
-        SqliteError(std::string_view operation, int code, std::string_view detail);
-
-        // The operation that failed, e.g. "prepare get" or "put".
-        [[nodiscard]] const std::string& operation() const noexcept { return operation_; }
-
-        // sqlite3 result code, e.g. SQLITE_READONLY or SQLITE_TOOBIG.
-        [[nodiscard]] int code() const noexcept { return code_; }
-
-    private:
-        std::string operation_;
-        int code_;
-    };
-
     // Command Query Separation, and it is the interface's whole shape: the three
     // queries return something and change nothing, the three commands change
     // something and return nothing. There is no bool anywhere to ignore, so a

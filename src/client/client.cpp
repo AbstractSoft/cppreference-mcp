@@ -1,4 +1,7 @@
 #include "client.hpp"
+
+#include "retry_budget.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <iomanip>

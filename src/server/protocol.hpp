@@ -7,6 +7,10 @@
 #include <optional>
 #include <string>
 
+#include "era.hpp"
+#include "protocol_response.hpp"
+#include "request_context.hpp"
+
 namespace cppreference::server
 {
     // Modern MCP revision implemented by this server (stateless, per-request
@@ -35,31 +39,6 @@ namespace cppreference::server
     inline constexpr int error_header_mismatch = -32020;
     inline constexpr int error_missing_client_capability = -32021;
     inline constexpr int error_unsupported_protocol_version = -32022;
-
-    // Which revision a request is being served under.
-    enum class Era
-    {
-        Modern,  // per-request params._meta, stateless
-        Legacy,  // initialize handshake
-        Unknown  // the body never named a revision: framing failures only
-    };
-
-    // Transport-level information needed to validate a 2026-07-28 request.
-    struct RequestContext
-    {
-        bool http = false;
-        std::string protocol_version;
-        std::string method;
-        std::string name;
-    };
-
-    // A JSON-RPC response together with the era it was served under, so the
-    // transport can pick the right HTTP status.
-    struct ProtocolResponse
-    {
-        nlohmann::json body;
-        Era era = Era::Modern;
-    };
 
     // Executes the cppreference-lookup tool. The protocol layer validates the
     // arguments before invoking this callback.

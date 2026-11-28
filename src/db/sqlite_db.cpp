@@ -1,5 +1,7 @@
 #include "sqlite_db.hpp"
 
+#include "statement_guard.hpp"
+
 #include <chrono>
 #include <format>
 #include <string>
@@ -82,37 +84,11 @@ namespace cppreference::db
             }
         }
 
-        // Every exit path has to return the statement to its initial state: a
-        // stepped-but-unreset statement keeps its transaction open and its bindings
-        // in place, so the next call on it would read the wrong row.
-        class StatementGuard
-        {
-        public:
-            explicit StatementGuard(sqlite3_stmt* stmt)
-                : stmt_{stmt}
-            {
-            }
-
-            ~StatementGuard()
-            {
-                sqlite3_reset(stmt_);
-                sqlite3_clear_bindings(stmt_);
-            }
-
-            StatementGuard(const StatementGuard&) = delete;
-            StatementGuard& operator=(const StatementGuard&) = delete;
-            StatementGuard(StatementGuard&&) = delete;
-            StatementGuard& operator=(StatementGuard&&) = delete;
-
-        private:
-            sqlite3_stmt* stmt_;
-        };
-
         // size_bytes() and row_count() are single-row, single-column counters that
         // bind nothing, so they share the step-read sequence.
         std::size_t read_counter(sqlite3_stmt* stmt, sqlite3* db, const std::string_view operation)
         {
-            const StatementGuard guard{stmt};
+            const detail::StatementGuard guard{stmt};
 
             const int code = sqlite3_step(stmt);
             if (code != SQLITE_ROW)
@@ -233,7 +209,7 @@ namespace cppreference::db
 
     std::optional<std::string> SqliteDb::get(const std::string_view key) const
     {
-        const StatementGuard guard{stmt_get_};
+        const detail::StatementGuard guard{stmt_get_};
 
         bind_text(stmt_get_, 1, key, "get", db_);
         bind_int64(stmt_get_, 2, now_seconds(), "get", db_);
@@ -279,7 +255,7 @@ namespace cppreference::db
     void SqliteDb::put(const std::string_view key, const std::string_view value,
                        const int64_t ttl_seconds) const
     {
-        const StatementGuard guard{stmt_put_};
+        const detail::StatementGuard guard{stmt_put_};
         const int64_t expires_at = now_seconds() + ttl_seconds;
 
         bind_text(stmt_put_, 1, key, "put", db_);
@@ -291,7 +267,7 @@ namespace cppreference::db
 
     void SqliteDb::evict_expired() const
     {
-        const StatementGuard guard{stmt_evict_expired_};
+        const detail::StatementGuard guard{stmt_evict_expired_};
 
         bind_int64(stmt_evict_expired_, 1, now_seconds(), "evict_expired", db_);
 
@@ -300,7 +276,7 @@ namespace cppreference::db
 
     void SqliteDb::evict_oldest(const size_t count) const
     {
-        const StatementGuard guard{stmt_evict_oldest_};
+        const detail::StatementGuard guard{stmt_evict_oldest_};
 
         bind_int64(stmt_evict_oldest_, 1, static_cast<int64_t>(count), "evict_oldest", db_);
 
