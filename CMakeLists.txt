@@ -48,10 +48,20 @@ set(OPENSSL_ROOT_DIR /opt/homebrew/opt/openssl)
 # FetchContent for dependencies
 include(FetchContent)
 
+# JSON is a direct dependency of this project, not a transitive one: the
+# protocol, server, transport and client sources name nlohmann::json in their
+# own declarations. The configuration library fetches it too, but that
+# CMakeLists.txt is never processed here (see the SOURCE_SUBDIR no-cmake note
+# below), so its target cannot be relied on.
+#
+# SYSTEM keeps the headers off the user-header search path: without it they
+# arrive as -I, so a warning from upstream json.hpp lands in our build output.
+# The test and fuzz targets already got -isystem for gtest the same way.
 FetchContent_Declare(
         nlohmann_json
         GIT_REPOSITORY https://github.com/nlohmann/json.git
         GIT_TAG v3.11.3
+        SYSTEM
 )
 FetchContent_MakeAvailable(nlohmann_json)
 
@@ -166,7 +176,6 @@ target_link_libraries(cppreference-mcp PRIVATE
 target_include_directories(cppreference-mcp PRIVATE
         ${CMAKE_SOURCE_DIR}/src
         ${cpp-httplib_SOURCE_DIR}
-        ${nlohmann_json_SOURCE_DIR}/single_include
         ${configuration_SOURCE_DIR}/include
         ${thread_pool_SOURCE_DIR}/include
         ${html_md_SOURCE_DIR}/include

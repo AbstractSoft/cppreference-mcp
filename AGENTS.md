@@ -312,11 +312,20 @@ location falls back.
 ```
 
 - Default values live in `config.cpp`, not on the `*Config` structs in
-  `config.hpp`. `apply_defaults()` writes each one into the loaded document
-  for any key the file left out (`set_if_absent()`), and only then does the
-  reflectable read run, so the file wins wherever it speaks and the struct
-  fields never stand in for a default. A `static_assert` pins every numeric
-  default inside its own range: a default outside its bounds would be a
+  `config.hpp`. Each validated numeric setting is one row of
+  `numeric_settings` — key path, default, lower bound, upper bound — and the
+  four defaults nothing validates sit in the block below it. Seeding
+  (`apply_defaults()`) and bounds checking (`apply_ranges()`) both loop over
+  that table, so a value, its range and its error text cannot drift apart and
+  adding a setting is one row plus one struct field.
+- `apply_defaults()` writes the defaults into the loaded document for any key
+  the file left out (`set_if_absent()`), and only then does the reflectable
+  read run: the file wins wherever it speaks and the struct fields never stand
+  in for a default. This is not decoration — `Reflectable::from_json` leaves
+  an absent key at whatever the object already holds, so without the seeding an
+  omitted key would fall back to zero or empty.
+- `every_default_within_its_range()` is a `consteval` walk of the table behind
+  a `static_assert`: a default outside its own bounds is a build error, not a
   startup failure no config file could write away.
 - Every validated value must be positive; the bounds are `size_t` and each
   field has a lower and an upper limit (`config.cpp`, `require_range()`):

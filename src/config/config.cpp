@@ -2,7 +2,9 @@
 
 #include "configuration.hpp"
 
-#include <nlohmann/json.hpp>
+#include <array>
+#include <cstddef>
+#include <format>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -11,27 +13,70 @@ namespace cppreference::config
 {
     namespace
     {
-        // Every bound is size_t to match the config fields: comparing a signed
+        // One row per validated numeric setting: the key a config file may
+        // leave out, the default that fills it, and the range a written value
+        // has to land in. They share a row because they share a fate — a default
+        // outside its own bounds is a startup failure no file can write away —
+        // and keeping them apart across this file is how the three drift.
+        //
+        // Seeding, bounds checking and the error text all come from the same
+        // row, so adding a setting is one line here plus one field in the
+        // config structs.
+        struct NumericSetting
+        {
+            std::string_view key;
+            size_t default_value;
+            size_t min_value;
+            size_t max_value;
+        };
+
+        // Bounds are size_t to match the config fields: comparing a signed
         // field against an unsigned bound would convert the field and let an
         // out-of-range value through.
         //
         // Upper bounds are not optional. nlohmann converts a negative JSON
-        // number into a huge size_t instead of rejecting it, so a field with a
+        // number into a huge size_t instead of rejecting it, so a row with a
         // lower bound only would silently accept a negative setting.
-        constexpr size_t min_ttl_seconds = 1;
-        constexpr size_t max_ttl_seconds = 86400;
-        constexpr size_t min_max_size_mb = 1;
-        constexpr size_t max_max_size_mb = 1024;
-        constexpr size_t min_timeout_seconds = 1;
-        constexpr size_t max_timeout_seconds = 3600;
-        constexpr size_t min_retry_delay_ms = 1;
-        constexpr size_t max_retry_delay_ms = 60000;
-        constexpr size_t min_max_retries = 1;
-        constexpr size_t max_max_retries = 10;
-        constexpr size_t min_thread_pool_size = 1;
-        constexpr size_t max_thread_pool_size = 256;
-        constexpr size_t min_http_port = 1024;
-        constexpr size_t max_http_port = 65535;
+        constexpr std::array<NumericSetting, 7> numeric_settings = {
+            {
+                {.key = "cache.default_ttl_seconds", .default_value = 300, .min_value = 1, .max_value = 86400},
+                {.key = "cache.max_size_mb", .default_value = 50, .min_value = 1, .max_value = 1024},
+                {.key = "client.timeout_seconds", .default_value = 10, .min_value = 1, .max_value = 3600},
+                {.key = "client.rate_limit_retry_delay_ms", .default_value = 1000, .min_value = 1, .max_value = 60000},
+                // The floor of 1 means retries cannot be disabled from configuration.
+                {.key = "client.max_retries", .default_value = 3, .min_value = 1, .max_value = 10},
+                {.key = "server.thread_pool_size", .default_value = 10, .min_value = 1, .max_value = 256},
+                // Port 0 used to select stdio mode. That transport is gone, so this
+                // floor is a privileged-port guard and 0 is rejected like any other
+                // out-of-range value; see Server::run().
+                {.key = "server.http_port", .default_value = 8082, .min_value = 1024, .max_value = 65535}
+            }
+        };
+
+        // Defaults for the settings nothing validates. They sit with the table
+        // above so that every value a missing key can take is written down in
+        // one place, in this file, and nowhere on the config structs.
+        constexpr bool default_cache_enabled = true;
+        constexpr const char* default_cache_path = "./cache.db";
+        constexpr const char* default_base_url = "https://en.cppreference.com";
+        constexpr bool default_dump_files = false;
+
+        // Same argument the static_asserts used to make, but over the table, so
+        // a new row cannot arrive without its default being checked against its
+        // own range.
+        consteval bool every_default_within_its_range()
+        {
+            for (const auto& setting : numeric_settings)
+            {
+                if (setting.default_value < setting.min_value || setting.default_value > setting.max_value)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        static_assert(every_default_within_its_range(), "a config default is outside its own range");
 
         void require_range(const size_t value, const size_t min_value, const size_t max_value,
                            const std::string_view field)
@@ -39,52 +84,23 @@ namespace cppreference::config
             if (value < min_value || value > max_value)
             {
                 throw std::runtime_error(
-                    std::string{field} + " must be between " + std::to_string(min_value) + " and " + std::to_string(
-                        max_value));
+                    std::format("{} must be between {} and {}", field, min_value, max_value));
             }
         }
 
-        // Defaults for every key a config file may leave out. They sit here,
-        // next to the bounds they have to satisfy, rather than on the config
-        // structs: a struct field is a plain value, and the reader starts from
-        // a freshly constructed one, so a default written on the struct is easy
-        // to lose and hard to trace. apply_defaults() puts them into the
-        // document before the read.
-        constexpr bool default_cache_enabled = true;
-        constexpr const char* default_cache_path = "./cache.db";
-        constexpr size_t default_ttl_seconds = 300;
-        constexpr size_t default_max_size_mb = 50;
-
-        constexpr const char* default_base_url = "https://en.cppreference.com";
-        constexpr size_t default_timeout_seconds = 10;
-        constexpr size_t default_retry_delay_ms = 1000;
-        constexpr size_t default_max_retries = 3;
-
-        constexpr bool default_dump_files = false;
-
-        constexpr size_t default_thread_pool_size = 10;
-        constexpr unsigned int default_http_port = 8082;
-
-        // A default outside its own range would be a startup failure that no
-        // config file could write away, so it is a build error instead.
-        static_assert(default_ttl_seconds >= min_ttl_seconds && default_ttl_seconds <= max_ttl_seconds);
-        static_assert(default_max_size_mb >= min_max_size_mb && default_max_size_mb <= max_max_size_mb);
-        static_assert(default_timeout_seconds >= min_timeout_seconds &&
-                      default_timeout_seconds <= max_timeout_seconds);
-        static_assert(default_retry_delay_ms >= min_retry_delay_ms &&
-                      default_retry_delay_ms <= max_retry_delay_ms);
-        static_assert(default_max_retries >= min_max_retries && default_max_retries <= max_max_retries);
-        static_assert(default_thread_pool_size >= min_thread_pool_size &&
-                      default_thread_pool_size <= max_thread_pool_size);
-        static_assert(default_http_port >= min_http_port && default_http_port <= max_http_port);
-
         // configuration leaves an absent key at whatever the object already
-        // holds. Seeding the document is what makes that "whatever" the default
-        // above instead of zero: the file wins wherever it speaks, and a default
-        // fills only what it left out. A missing section is created too, so a
-        // file that says nothing about "cache" still starts.
+        // holds, and the reader starts from a freshly constructed one. Seeding
+        // the document is what makes that "whatever" the default instead of
+        // zero: the file wins wherever it speaks, and a default fills only what
+        // it left out. A missing section is created too, so a file that says
+        // nothing about "cache" still starts.
+        //
+        // A template because Configuration::set() is one: forwarding the value's
+        // type keeps nlohmann::json out of this file, whose only JSON contact is
+        // through the configuration library.
+        template <typename T>
         void set_if_absent(configuration::Configuration& cfg, const std::string_view key,
-                           const nlohmann::json& value)
+                           const T& value)
         {
             if (!cfg.has(key))
             {
@@ -96,18 +112,26 @@ namespace cppreference::config
         {
             set_if_absent(cfg, "cache.enabled", default_cache_enabled);
             set_if_absent(cfg, "cache.path", default_cache_path);
-            set_if_absent(cfg, "cache.default_ttl_seconds", default_ttl_seconds);
-            set_if_absent(cfg, "cache.max_size_mb", default_max_size_mb);
-
             set_if_absent(cfg, "client.base_url", default_base_url);
-            set_if_absent(cfg, "client.timeout_seconds", default_timeout_seconds);
-            set_if_absent(cfg, "client.rate_limit_retry_delay_ms", default_retry_delay_ms);
-            set_if_absent(cfg, "client.max_retries", default_max_retries);
-
             set_if_absent(cfg, "content.dump_files", default_dump_files);
 
-            set_if_absent(cfg, "server.thread_pool_size", default_thread_pool_size);
-            set_if_absent(cfg, "server.http_port", default_http_port);
+            for (const auto& setting : numeric_settings)
+            {
+                set_if_absent(cfg, setting.key, setting.default_value);
+            }
+        }
+
+        void apply_ranges(const configuration::Configuration& cfg)
+        {
+            for (const auto& setting : numeric_settings)
+            {
+                // Read under the key rather than out of the config struct: the
+                // table speaks key paths, and after apply_defaults() every row
+                // has a value to read. The struct read runs first, so a value of
+                // the wrong type is still reported against its field name.
+                require_range(cfg.get<size_t>(setting.key), setting.min_value, setting.max_value,
+                              setting.key);
+            }
         }
     } // namespace
 
@@ -135,22 +159,6 @@ namespace cppreference::config
         app_config_.content = cfg.get<ContentConfig>("content");
         app_config_.server = cfg.get<ServerConfig>("server");
 
-        require_range(app_config_.cache.default_ttl_seconds, min_ttl_seconds, max_ttl_seconds,
-                      "cache.default_ttl_seconds");
-        require_range(app_config_.cache.max_size_mb, min_max_size_mb, max_max_size_mb, "cache.max_size_mb");
-
-        require_range(app_config_.client.timeout_seconds, min_timeout_seconds, max_timeout_seconds,
-                      "client.timeout_seconds");
-        require_range(app_config_.client.rate_limit_retry_delay_ms, min_retry_delay_ms, max_retry_delay_ms,
-                      "client.rate_limit_retry_delay_ms");
-        require_range(app_config_.client.max_retries, min_max_retries, max_max_retries, "client.max_retries");
-
-        require_range(app_config_.server.thread_pool_size, min_thread_pool_size, max_thread_pool_size,
-                      "server.thread_pool_size");
-
-        // Every bound is positive, including the port. Port 0 used to select
-        // stdio mode, so that transport is no longer reachable from
-        // configuration; see Server::run().
-        require_range(app_config_.server.http_port, min_http_port, max_http_port, "server.http_port");
+        apply_ranges(cfg);
     }
 } // namespace cppreference::config
