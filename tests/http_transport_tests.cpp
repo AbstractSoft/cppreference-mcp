@@ -163,6 +163,27 @@ TEST_F(HttpTransportTest, MalformedJsonIsHttp400)
     EXPECT_EQ(nlohmann::json::parse(res.body).at("error").at("code"), -32700);
 }
 
+TEST_F(HttpTransportTest, JsonRpcFramingErrorsAreHttp400InBothEras)
+{
+    // A JSON array is well-formed but is not a request object, so the era is
+    // never identified. The status must not depend on which era the client was
+    // heading for.
+    for (const bool modern : {false, true})
+    {
+        httplib::Request req = post(nlohmann::json::array({1, 2, 3}).dump());
+        if (modern)
+        {
+            add_modern_headers(req, "tools/call", "cppreference-lookup");
+        }
+
+        httplib::Response res;
+        handle_http_request(protocol_, req, res);
+
+        EXPECT_EQ(res.status, 400) << (modern ? "modern" : "legacy");
+        EXPECT_EQ(nlohmann::json::parse(res.body).at("error").at("code"), -32600);
+    }
+}
+
 TEST_F(HttpTransportTest, NotificationsAreAcceptedWithoutABody)
 {
     httplib::Response res;

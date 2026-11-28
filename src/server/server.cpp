@@ -188,8 +188,12 @@ namespace cppreference::server
                       }
                   });
 
+                  // The client stops retrying on its own budget, which is one
+                  // timeout shorter than this wait, so timing out here means
+                  // the request wedged rather than merely backed off.
                   auto timeout = std::chrono::seconds{
-                      config_.get_client_config().timeout_seconds * 5
+                      config_.get_client_config().timeout_seconds *
+                      client::caller_wait_timeouts
                   };
                   if (future.wait_for(timeout) != std::future_status::ready)
                   {

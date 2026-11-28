@@ -61,12 +61,22 @@ namespace cppreference::server
             return false;
         }
 
+        // Revisions accepted in params._meta, i.e. served without a handshake.
+        // discover advertises exactly these: a legacy revision listed there
+        // would promise a stateless request the modern path rejects with
+        // -32022.
+        nlohmann::json modern_supported_versions()
+        {
+            return nlohmann::json::array({mcp_protocol_version});
+        }
+
         // Every revision this server speaks, newest first: used to answer
         // UnsupportedProtocolVersionError, where listing the legacy revisions
-        // lets a dual-era client fall back instead of giving up.
-        nlohmann::json supported_versions()
+        // lets a dual-era client fall back instead of giving up. Built on top
+        // of the advertised list so the two cannot drift apart.
+        nlohmann::json served_protocol_versions()
         {
-            nlohmann::json versions = nlohmann::json::array({mcp_protocol_version});
+            auto versions = modern_supported_versions();
             for (const auto* legacy : legacy_protocol_versions)
             {
                 versions.push_back(legacy);
@@ -124,7 +134,7 @@ namespace cppreference::server
     {
         return nlohmann::json{
             {"resultType", "complete"},
-            {"supportedVersions", nlohmann::json::array({mcp_protocol_version})},
+            {"supportedVersions", modern_supported_versions()},
             {"capabilities", nlohmann::json{{"tools", nlohmann::json{{"listChanged", false}}}}},
             {"ttlMs", 0},
             {"cacheScope", "private"},
@@ -162,7 +172,7 @@ namespace cppreference::server
             return ProtocolResponse{
                 error_response(nullptr, -32600,
                                "Invalid Request: body must be a single JSON-RPC request object"),
-                Era::Legacy
+                Era::Unknown
             };
         }
 
@@ -172,7 +182,7 @@ namespace cppreference::server
             const auto id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
             return ProtocolResponse{
                 error_response(id, -32600, "Invalid Request: jsonrpc must be \"2.0\""),
-                Era::Legacy
+                Era::Unknown
             };
         }
 
@@ -182,7 +192,7 @@ namespace cppreference::server
             const auto id = request.contains("id") ? request["id"] : nlohmann::json(nullptr);
             return ProtocolResponse{
                 error_response(id, -32600, "Invalid Request: method must be a non-empty string"),
-                Era::Legacy
+                Era::Unknown
             };
         }
 
@@ -202,6 +212,9 @@ namespace cppreference::server
         {
             if (!request["params"].is_object())
             {
+                // A request is modern only when params._meta names a revision,
+                // so params that cannot hold _meta are legacy by definition:
+                // the era here is known, unlike the framing failures above.
                 return ProtocolResponse{
                     error_response(request_id, -32602, "Invalid params: params must be an object"),
                     Era::Legacy
@@ -251,7 +264,7 @@ namespace cppreference::server
             return wrap(error_response(
                 request_id, error_unsupported_protocol_version, "Unsupported protocol version",
                 nlohmann::json{
-                    {"supported", supported_versions()},
+                    {"supported", served_protocol_versions()},
                     {"requested", body_version}
                 }));
         }
@@ -466,22 +479,31 @@ namespace cppreference::server
             return 200;
         }
 
-        // Handshake-era clients treat any non-2xx reply as a transport failure
-        // and never read the JSON-RPC error body, so semantic errors travel
-        // with a 200 status. Messages that do not follow JSON-RPC at all still
-        // answer with 400, as the legacy Streamable HTTP rules require.
-        if (era == Era::Legacy)
+        const int code = response["error"].value("code", -32603);
+
+        // A body that does not follow JSON-RPC at all answers 400 under both
+        // revisions, so the framing codes are resolved before the era is
+        // consulted. That is what lets a pre-era failure carry Era::Unknown
+        // without depending on which era the transport happens to assume.
+        if (code == -32700 || code == -32600)
         {
-            const int framing_code = response["error"].value("code", -32603);
-            return (framing_code == -32700 || framing_code == -32600) ? 400 : 200;
+            return 400;
         }
 
-        switch (response["error"].value("code", -32603))
+        // Handshake-era clients treat any non-2xx reply as a transport failure
+        // and never read the JSON-RPC error body, so semantic errors travel
+        // with a 200 status.
+        if (era == Era::Legacy)
+        {
+            return 200;
+        }
+
+        // Era::Modern and Era::Unknown share the strict mapping: the 200
+        // accommodation belongs to clients that announced a handshake era.
+        switch (code)
         {
         case -32601:
             return 404;
-        case -32700:
-        case -32600:
         case -32602:
         case error_header_mismatch:
         case error_missing_client_capability:

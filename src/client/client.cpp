@@ -35,7 +35,42 @@ namespace cppreference::client
 
             return escaped.str();
         }
+
+        // Exponential backoff: retry_delay * 2^attempt. The clamp only guards
+        // against a shift wider than the duration type: configuration caps
+        // max_retries at 10.
+        std::chrono::milliseconds exponential_backoff(const std::chrono::milliseconds base,
+                                                     const std::size_t attempt)
+        {
+            return base * (1LL << std::min<std::size_t>(attempt, 20));
+        }
     } // namespace
+
+    bool fits_before_deadline(const std::chrono::steady_clock::time_point now,
+                              const std::chrono::steady_clock::time_point deadline,
+                              const std::chrono::milliseconds request_timeout,
+                              const std::chrono::milliseconds backoff)
+    {
+        return now + backoff + request_timeout < deadline;
+    }
+
+    RetryBudget::RetryBudget(const std::chrono::seconds request_timeout,
+                             const std::chrono::milliseconds total)
+        : request_timeout_{request_timeout}
+          , deadline_{std::chrono::steady_clock::now() + total}
+    {
+    }
+
+    RetryBudget::RetryBudget(const std::chrono::seconds request_timeout)
+        : RetryBudget(request_timeout, request_timeout * request_budget_timeouts)
+    {
+    }
+
+    bool RetryBudget::has_room_for(const std::chrono::milliseconds backoff) const
+    {
+        return fits_before_deadline(std::chrono::steady_clock::now(), deadline_, request_timeout_,
+                                    backoff);
+    }
 
     Client::Client(std::string base_url, std::chrono::seconds timeout, const std::size_t max_retries,
                  const std::size_t retry_delay_ms)
@@ -60,6 +95,7 @@ namespace cppreference::client
     {
         std::size_t retries = 0;
         const std::size_t max_attempts = max_retries_ + 1;
+        const RetryBudget budget{timeout_};
 
         for (std::size_t attempt = 0; attempt < max_attempts; ++attempt)
         {
@@ -71,10 +107,9 @@ namespace cppreference::client
 
             if (!res)
             {
-                if (attempt < max_attempts - 1)
+                const auto backoff = exponential_backoff(retry_delay_, attempt);
+                if (attempt < max_attempts - 1 && budget.has_room_for(backoff))
                 {
-                    // Exponential backoff: retry_delay * 2^attempt
-                    auto backoff = retry_delay_ * (1LL << attempt);
                     std::this_thread::sleep_for(backoff);
                     retries++;
                     continue;
@@ -85,10 +120,9 @@ namespace cppreference::client
             if (res->status == http_status_too_many_requests || res->status == http_status_service_unavailable || res->
                 status == 522)
             {
-                if (attempt < max_attempts - 1)
+                const auto backoff = exponential_backoff(retry_delay_, attempt);
+                if (attempt < max_attempts - 1 && budget.has_room_for(backoff))
                 {
-                    // Exponential backoff
-                    auto backoff = retry_delay_ * (1LL << attempt);
                     std::this_thread::sleep_for(backoff);
                     retries++;
                     continue;
@@ -182,6 +216,8 @@ namespace cppreference::client
 
     std::optional<std::string> Client::get_page_content(std::string_view title)
     {
+        const RetryBudget budget{timeout_};
+
         for (std::size_t attempt = 0; attempt <= max_retries_; ++attempt)
         {
             auto res = [this, &title]()
@@ -193,7 +229,7 @@ namespace cppreference::client
 
             if (!res)
             {
-                if (attempt < max_retries_)
+                if (attempt < max_retries_ && budget.has_room_for(retry_delay_))
                 {
                     std::this_thread::sleep_for(retry_delay_);
                     continue;
@@ -203,7 +239,7 @@ namespace cppreference::client
 
             if (res->status == http_status_too_many_requests || res->status == http_status_service_unavailable)
             {
-                if (attempt < max_retries_)
+                if (attempt < max_retries_ && budget.has_room_for(retry_delay_))
                 {
                     std::this_thread::sleep_for(retry_delay_);
                     continue;
@@ -235,7 +271,7 @@ namespace cppreference::client
             catch (const std::exception&)
             {
                 // JSON parse error – treat as transient and retry
-                if (attempt < max_retries_)
+                if (attempt < max_retries_ && budget.has_room_for(retry_delay_))
                 {
                     std::this_thread::sleep_for(retry_delay_);
                     continue;
@@ -252,6 +288,8 @@ namespace cppreference::client
 
     std::optional<std::string> Client::get_page_html(std::string_view title)
     {
+        const RetryBudget budget{timeout_};
+
         for (std::size_t attempt = 0; attempt <= max_retries_; ++attempt)
         {
             auto res = [this, &title]()
@@ -262,7 +300,7 @@ namespace cppreference::client
 
             if (!res)
             {
-                if (attempt < max_retries_)
+                if (attempt < max_retries_ && budget.has_room_for(retry_delay_))
                 {
                     std::this_thread::sleep_for(retry_delay_);
                     continue;
@@ -272,7 +310,7 @@ namespace cppreference::client
 
             if (res->status == http_status_too_many_requests || res->status == http_status_service_unavailable)
             {
-                if (attempt < max_retries_)
+                if (attempt < max_retries_ && budget.has_room_for(retry_delay_))
                 {
                     std::this_thread::sleep_for(retry_delay_);
                     continue;

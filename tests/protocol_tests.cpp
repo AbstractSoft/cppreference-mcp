@@ -3,8 +3,10 @@
 
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace cppreference::server;
 
@@ -781,23 +783,6 @@ TEST_F(ProtocolTest, LegacyInitializeIsNotRejectedAsUnknownMethod)
     EXPECT_FALSE(response->body.contains("error"));
 }
 
-TEST_F(ProtocolTest, UnsupportedModernRevisionListsLegacyFallbacks)
-{
-    auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", make_meta("1900-01-01")}}), in_process_ctx());
-
-    ASSERT_TRUE(response.has_value());
-    EXPECT_EQ(response->era, Era::Modern);
-    EXPECT_EQ(response->body["error"]["code"], error_unsupported_protocol_version);
-
-    const auto supported = response->body["error"]["data"]["supported"];
-    EXPECT_EQ(supported[0], mcp_protocol_version);
-    for (const auto* legacy : legacy_protocol_versions)
-    {
-        EXPECT_NE(std::find(supported.begin(), supported.end(), nlohmann::json(legacy)),
-                  supported.end()) << legacy;
-    }
-}
 
 // ── Era detection and legacy status mapping ──────────────────────────────────
 
@@ -920,4 +905,128 @@ TEST_F(ProtocolTest, LegacyToolHandlerExceptionBecomesInternalError)
               std::string::npos);
     // The error still reaches a handshake-era client as readable JSON-RPC.
     EXPECT_EQ(http_status_for(response->body, response->era), 200);
+}
+
+// ── Era tagging for pre-dispatch failures ───────────────────────────────────
+
+TEST_F(ProtocolTest, FramingErrorsReportAnUnknownEra)
+{
+    // None of these bodies names a revision, so no era was chosen. Claiming one
+    // would make the HTTP status depend on an era the request never asked for.
+    const std::vector<nlohmann::json> malformed = {
+        nlohmann::json::array(),
+        nlohmann::json{{"jsonrpc", "1.0"}, {"id", 1}, {"method", "ping"}},
+        nlohmann::json{{"jsonrpc", "2.0"}, {"id", 1}}
+    };
+
+    for (const auto& request : malformed)
+    {
+        auto response = protocol_.handle_request(request, in_process_ctx());
+
+        ASSERT_TRUE(response.has_value());
+        EXPECT_EQ(response->body["error"]["code"], -32600);
+        EXPECT_EQ(response->era, Era::Unknown);
+        // Both mappings answer 400, whichever era a transport assumes.
+        EXPECT_EQ(http_status_for(response->body, response->era), 400);
+    }
+}
+
+TEST_F(ProtocolTest, InvalidParamsStillKnowItsEra)
+{
+    // params cannot hold _meta, so the request is legacy by definition rather
+    // than by absence of evidence.
+    auto response = protocol_.handle_request(
+        nlohmann::json{{"jsonrpc", "2.0"}, {"id", 7}, {"method", "ping"}, {"params", 5}},
+        in_process_ctx());
+
+    ASSERT_TRUE(response.has_value());
+    EXPECT_EQ(response->era, Era::Legacy);
+    EXPECT_EQ(http_status_for(response->body, response->era), 200);
+}
+
+TEST(HttpStatus, FramingCodesIgnoreTheEra)
+{
+    for (const int code : {-32700, -32600})
+    {
+        for (const auto era : {Era::Modern, Era::Legacy, Era::Unknown})
+        {
+            const nlohmann::json response{
+                {"jsonrpc", "2.0"}, {"id", 1}, {"error", {{"code", code}, {"message", "bad"}}}
+            };
+            EXPECT_EQ(http_status_for(response, era), 400) << "code " << code;
+        }
+    }
+}
+
+TEST(HttpStatus, UnknownEraUsesTheStrictMapping)
+{
+    struct Case
+    {
+        int code;
+        int status;
+    };
+
+    // Anything beyond a framing code that reaches an unknown era keeps the
+    // strict mapping: the 200 accommodation belongs to handshake-era clients.
+    for (const Case& item : {Case{-32601, 404}, Case{-32602, 400}, Case{-32603, 500},
+                             Case{error_header_mismatch, 400}})
+    {
+        const nlohmann::json response{
+            {"jsonrpc", "2.0"}, {"id", 1}, {"error", {{"code", item.code}, {"message", "x"}}}
+        };
+        EXPECT_EQ(http_status_for(response, Era::Unknown), item.status) << item.code;
+    }
+}
+
+// ── Version lists: advertised revisions versus every served revision ────────
+
+TEST(VersionLists, DiscoverAdvertisesOnlyTheStatelessRevision)
+{
+    const auto advertised = Protocol::discover_result()["supportedVersions"];
+
+    ASSERT_TRUE(advertised.is_array());
+    ASSERT_EQ(advertised.size(), 1u);
+    EXPECT_EQ(advertised[0], mcp_protocol_version);
+}
+
+TEST_F(ProtocolTest, UnsupportedRevisionErrorListsEveryServedRevision)
+{
+    auto response = protocol_.handle_request(
+        make_request("tools/list", {{"_meta", make_meta("1900-01-01")}}), in_process_ctx());
+
+    ASSERT_TRUE(response.has_value());
+    EXPECT_EQ(response->era, Era::Modern);
+    EXPECT_EQ(response->body["error"]["code"], error_unsupported_protocol_version);
+    const auto supported = response->body["error"]["data"]["supported"];
+
+    ASSERT_EQ(supported.size(), 1 + legacy_protocol_versions.size());
+    EXPECT_EQ(supported[0], mcp_protocol_version);
+    for (const auto* legacy : legacy_protocol_versions)
+    {
+        EXPECT_NE(std::find(supported.begin(), supported.end(), nlohmann::json(legacy)),
+                  supported.end()) << legacy;
+    }
+
+    for (size_t i = 0; i < supported.size(); ++i)
+    {
+        const auto duplicate = std::find(supported.begin() + i + 1, supported.end(), supported[i]);
+        EXPECT_EQ(duplicate, supported.end()) << "duplicate " << supported[i];
+    }
+}
+
+TEST_F(ProtocolTest, AdvertisedRevisionsAreASubsetOfTheServedRevisions)
+{
+    const auto advertised = Protocol::discover_result()["supportedVersions"];
+    auto response = protocol_.handle_request(
+        make_request("tools/list", {{"_meta", make_meta("1900-01-01")}}), in_process_ctx());
+
+    ASSERT_TRUE(response.has_value());
+    const auto supported = response->body["error"]["data"]["supported"];
+
+    // discover must never promise a revision the -32022 payload refuses.
+    for (const auto& version : advertised)
+    {
+        EXPECT_NE(std::find(supported.begin(), supported.end(), version), supported.end())
+            << version;
+    }
 }

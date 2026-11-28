@@ -20,9 +20,10 @@ ctest --test-dir cmake-build-debug --output-on-failure
 ```
 
 Suites: `ParserTest` (markdown conversion), `ProtocolTest` + `EraTest` +
-`HttpStatus` (MCP protocol), `HttpPolicy`/`HttpTransport` (transport
-admission and status wiring), `Cache`/`SqliteDb` (storage round-trips),
-`ConfigTest`/`ConfigTypes` (validation).
+`HttpStatus` + `VersionLists` (MCP protocol), `HttpPolicy`/`HttpTransport`
+(transport admission and status wiring), `Cache`/`SqliteDb` (storage
+round-trips), `RetryBudget` (retry deadlines), `ConfigTest`/`ConfigTypes`
+(validation).
 
 Fuzz target for the request boundary (`tests/fuzz_protocol.cpp`):
 
@@ -113,9 +114,12 @@ Modern era (stateless):
   modern and legacy revisions so a client can fall back. Version support is
   checked before header mirroring, so an old revision reaches `-32022` even
   when the mirrored headers are absent.
-- `server/discover` itself advertises only `2026-07-28` in
-  `supportedVersions`; a modern client learns about the legacy revisions
-  from the `-32022` payload, not from discover.
+- `server/discover` advertises only `2026-07-28` in `supportedVersions`; a
+  modern client learns about the legacy revisions from the `-32022` payload,
+  not from discover. Both lists are built in `protocol.cpp` from
+  `modern_supported_versions()`, the discover one being the prefix the error
+  list extends, so they cannot drift apart. A test locks the invariant:
+  discover must never promise a revision `-32022` refuses.
 
 Transport admission (`src/server/http_policy.hpp`, run in the server's
 pre-routing handler before any body is buffered):
@@ -141,8 +145,16 @@ Legacy era (initialize handshake — what OpenCode sends unless its
 
 HTTP status mapping differs by era: modern errors map `-32601` to 404 and
 parameter/header errors to 400, while legacy errors return 200 so the
-client can read the JSON-RPC body. Framing errors (`-32700`, `-32600`)
-stay 400 in both eras.
+client can read the JSON-RPC body. Framing errors (`-32700`, `-32600`) are
+resolved before the era is consulted, so they answer 400 in both eras.
+
+`Era::Unknown` marks a failure the dispatcher never reached — a body that is
+not a JSON-RPC request, or that does not parse at all. Such a request never
+named a revision, so no era can be claimed for it. Unknown shares the strict
+(modern) mapping: the 200 accommodation belongs to clients that announced a
+handshake era. `params` not being an object is different — params cannot hold
+`_meta`, so that request is `Era::Legacy` by definition, not by absence of
+evidence.
 
 ## Threading
 
@@ -154,8 +166,11 @@ stay 400 in both eras.
   `get_call_count_` is `std::atomic`.
 - **Server logging**: `static std::mutex log_mutex_` prevents interleaved
   output from concurrent thread pool workers.
-- **Thread pool**: Worker threads process `handle_tools_call_sync` tasks
-  with a configurable timeout (5× client timeout).
+- **Thread pool**: Worker threads process `handle_tools_call_sync` tasks with
+  a timeout of `client::caller_wait_timeouts` × client timeout. The client
+  stops retrying on its own, shorter budget (see *Rate Limit Handling*), so
+  this wait is the last resort for a request wedged inside cpp-httplib rather
+  than the normal end to a backed-off retry loop.
 - **SQLite**: Opened with `SQLITE_OPEN_FULLMUTEX`; the `Cache` mutex still
   serializes all access, so the mutex mode is a second line of defence
   rather than the only one.
@@ -319,8 +334,14 @@ CREATE TABLE IF NOT EXISTS cache (
 
 ## Rate Limit Handling
 
-- Detect HTTP 429/503 from cppreference.com
-- Retry after `rate_limit_retry_delay_ms` (up to `max_retries` attempts)
+- Detect HTTP 429/503 (and 522) from cppreference.com
+- `search()` backs off exponentially (`rate_limit_retry_delay_ms * 2^attempt`);
+  the page fetches retry at a flat delay. Both stop at `max_retries` attempts.
+- `client::RetryBudget` bounds one call to `request_budget_timeouts` × client
+  timeout, counting the backoff about to be slept plus the full timeout of the
+  attempt that follows it. A loop whose next sleep would cross that deadline
+  returns its failure instead of sleeping, so a retry never outlives the
+  caller's wait (`caller_wait_timeouts`, one timeout longer).
 - Cache hit → serve from cache (respects TTL), no HTTP call
 
 ## Tooling

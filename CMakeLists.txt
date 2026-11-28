@@ -223,9 +223,11 @@ if(BUILD_TESTS)
         tests/http_policy_tests.cpp
         tests/http_transport_tests.cpp
         tests/cache_tests.cpp
+        tests/client_budget_tests.cpp
         src/parser/html_to_md.cpp
         src/server/protocol.cpp
         src/server/http_transport.cpp
+        src/client/client.cpp
         src/config/config.cpp
         src/cache/cache.cpp
         src/db/sqlite_db.cpp

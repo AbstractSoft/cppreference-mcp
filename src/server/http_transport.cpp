@@ -8,8 +8,6 @@ namespace cppreference::server
     namespace
     {
         constexpr int http_status_accepted = 202;
-        constexpr int http_status_bad_request = 400;
-        constexpr int http_status_internal_error = 500;
 
         std::string json_to_string(const nlohmann::json& document)
         {
@@ -18,6 +16,20 @@ namespace cppreference::server
             } catch (const std::exception& e) {
                 return std::string{"JSON serialization error: "} + e.what();
             }
+        }
+
+        // Both failures below happen before the body is dispatched, so no
+        // revision has been identified: they are reported as pre-era errors and
+        // http_status_for decides the status from the code alone.
+        void set_transport_error(httplib::Response& res, const int code, const std::string& message)
+        {
+            const nlohmann::json error{
+                {"jsonrpc", "2.0"},
+                {"id", nullptr},
+                {"error", nlohmann::json{{"code", code}, {"message", message}}}
+            };
+            res.set_content(json_to_string(error), "application/json");
+            res.status = http_status_for(error, Era::Unknown);
         }
     } // namespace
 
@@ -31,24 +43,12 @@ namespace cppreference::server
         }
         catch (const nlohmann::json::parse_error& e)
         {
-            nlohmann::json error{
-                {"jsonrpc", "2.0"},
-                {"id", nullptr},
-                {"error", {{"code", -32700}, {"message", e.what()}}}
-            };
-            res.set_content(json_to_string(error), "application/json");
-            res.status = http_status_bad_request;
+            set_transport_error(res, -32700, e.what());
             return;
         }
         catch (const std::exception& e)
         {
-            nlohmann::json error{
-                {"jsonrpc", "2.0"},
-                {"id", nullptr},
-                {"error", {{"code", -32603}, {"message", e.what()}}}
-            };
-            res.set_content(json_to_string(error), "application/json");
-            res.status = http_status_internal_error;
+            set_transport_error(res, -32603, e.what());
             return;
         }
 

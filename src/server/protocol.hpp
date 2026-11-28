@@ -39,8 +39,9 @@ namespace cppreference::server
     // Which revision a request is being served under.
     enum class Era
     {
-        Modern, // per-request params._meta, stateless
-        Legacy  // initialize handshake
+        Modern,  // per-request params._meta, stateless
+        Legacy,  // initialize handshake
+        Unknown  // the body never named a revision: framing failures only
     };
 
     // Transport-level information needed to validate a 2026-07-28 request.
