@@ -14,6 +14,13 @@
 
 namespace cppreference::cache
 {
+    // Best-effort document cache over SQLite, safe to use from several threads.
+    //
+    // Command Query Separation, carried through from the layer below: get()
+    // answers and put() acts, and neither hands back a bool that a caller can
+    // drop. Storage failures arrive as db::SqliteError, which leaves the choice
+    // of what to do about them to the caller -- a failed write does not have to
+    // fail the request whose page is already in hand.
     class Cache
     {
     public:
@@ -25,14 +32,22 @@ namespace cppreference::cache
         Cache(Cache&&) = delete;
         Cache& operator=(Cache&&) = delete;
 
+        // Returns the stored value, or std::nullopt when nothing is stored under
+        // key -- absent and expired are the same answer to a caller. Throws
+        // db::SqliteError when the read itself could not run.
         std::optional<std::string> get(std::string_view key) const;
-        bool put(std::string_view key, std::string_view value) const;
-        bool remove(std::string_view key) const;
-        void evict_expired() const;
-        std::size_t size_bytes() const;
-        std::size_t row_count() const;
+
+        // Stores value under key, replacing whatever was there, and trims the
+        // store back inside max_size_mb first. Throws db::SqliteError when the row
+        // could not be written.
+        void put(std::string_view key, std::string_view value) const;
 
     private:
+        // Brings the store back under max_size_mb_, evicting the oldest rows. The
+        // count is computed once rather than deleted one row at a time, because the
+        // size signal is the file, and DELETE does not shrink a file.
+        void enforce_size_limit() const;
+
         int64_t ttl_seconds_;
         std::size_t max_size_mb_;
         std::size_t evict_check_interval_;

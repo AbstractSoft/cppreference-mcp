@@ -1,73 +1,85 @@
 #include "cache.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <mutex>
+
 namespace cppreference::cache
 {
-    Cache::Cache(std::string_view db_path, const int64_t ttl_seconds, const std::size_t max_size_mb,
-                 const std::size_t evict_check_interval)
+    namespace
+    {
+        // How many times the oldest row is older than the median is unknowable
+        // here, so the eviction count is derived from bytes: cover the overage,
+        // then take a tenth of the rows on top so the next write does not
+        // immediately need this pass again.
+        constexpr std::size_t headroom_percent = 10;
+    } // namespace
+
+    Cache::Cache(std::string_view db_path, int64_t ttl_seconds, std::size_t max_size_mb,
+                 std::size_t evict_check_interval)
         : ttl_seconds_{ttl_seconds}
-          , max_size_mb_{max_size_mb}
-          , evict_check_interval_{evict_check_interval}
-          , db_{std::make_unique<db::SqliteDb>(db_path)}
+        , max_size_mb_{max_size_mb}
+        , evict_check_interval_{std::max<std::size_t>(evict_check_interval, 1)}
+        , db_{std::make_unique<db::SqliteDb>(db_path)}
     {
     }
 
-    std::optional<std::string> Cache::get(const std::string_view key) const
+    std::optional<std::string> Cache::get(std::string_view key) const
     {
-        // One critical section for the read and for the cleanup pass that may
-        // ride along with it. Locking twice — evict, release, then read — would
-        // let another thread's put() land in the gap between them.
         std::lock_guard<std::mutex> lock{mutex_};
 
         if (++get_call_count_ % evict_check_interval_ == 0)
         {
-            (void)db_->evict_expired();
+            db_->evict_expired();
         }
 
         return db_->get(key);
     }
 
-    bool Cache::put(const std::string_view key, const std::string_view value) const
+    void Cache::put(std::string_view key, std::string_view value) const
     {
         std::lock_guard<std::mutex> lock{mutex_};
 
-        (void)db_->evict_expired();
+        db_->evict_expired();
+        enforce_size_limit();
+        db_->put(key, value, ttl_seconds_);
+    }
 
-        if (max_size_mb_ > 0)
+    void Cache::enforce_size_limit() const
+    {
+        if (max_size_mb_ == 0)
         {
-            const std::size_t max_bytes = max_size_mb_ * 1024ULL * 1024ULL;
-            while (db_->size_bytes() > max_bytes)
-            {
-                if (!db_->evict_oldest(1))
-                {
-                    return false;
-                }
-            }
+            return;
         }
 
-        return db_->put(key, value, ttl_seconds_);
-    }
+        const std::size_t max_bytes = max_size_mb_ * 1024ULL * 1024ULL;
+        const std::size_t used_bytes = db_->size_bytes();
 
-    bool Cache::remove(const std::string_view key) const
-    {
-        std::lock_guard<std::mutex> lock{mutex_};
-        return db_->remove(key);
-    }
+        if (used_bytes <= max_bytes)
+        {
+            return;
+        }
 
-    void Cache::evict_expired() const
-    {
-        std::lock_guard<std::mutex> lock{mutex_};
-        (void)db_->evict_expired();
-    }
+        // The loop this replaces deleted one row at a time while the file stayed
+        // over the limit -- and DELETE does not shrink a SQLite file, so an
+        // exhausted table left it spinning forever. Counting first also means the
+        // size of the store is read once rather than once per row.
+        const std::size_t rows = db_->row_count();
 
-    std::size_t Cache::size_bytes() const
-    {
-        std::lock_guard<std::mutex> lock{mutex_};
-        return db_->size_bytes();
-    }
+        if (rows == 0)
+        {
+            // Nothing stored, and nothing to reclaim without a VACUUM. Freeing the
+            // pages is not this layer's decision to make mid-request.
+            return;
+        }
 
-    std::size_t Cache::row_count() const
-    {
-        std::lock_guard<std::mutex> lock{mutex_};
-        return db_->row_count();
+        const std::size_t overage_bytes = used_bytes - max_bytes;
+        const std::size_t avg_row_bytes = std::max<std::size_t>(used_bytes / rows, 1);
+        const std::size_t rows_for_overage = overage_bytes / avg_row_bytes + 1;
+        const std::size_t headroom_rows = rows / headroom_percent;
+
+        const std::size_t rows_to_evict = std::min(rows, rows_for_overage + headroom_rows);
+
+        db_->evict_oldest(rows_to_evict);
     }
 } // namespace cppreference::cache

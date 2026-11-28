@@ -33,6 +33,59 @@ namespace
         std::filesystem::remove(path.string() + "-wal", error);
         std::filesystem::remove(path.string() + "-shm", error);
     }
+
+    // A BEFORE INSERT trigger that always aborts makes a write fail at step time
+    // while every statement still prepares. That is what a *command* failure needs:
+    // SQLite rejects a write against a view during prepare, so a view breaks the
+    // constructor instead (see the view-backed fixture below).
+    std::filesystem::path write_blocked_store(const std::filesystem::path& path)
+    {
+        sqlite3* db = nullptr;
+        if (sqlite3_open(path.string().c_str(), &db) != SQLITE_OK)
+        {
+            sqlite3_close(db);
+            return {};
+        }
+
+        const char* script =
+            "CREATE TABLE cache (key TEXT PRIMARY KEY, content TEXT NOT NULL, expires_at INTEGER NOT NULL);"
+            "CREATE TRIGGER block_inserts BEFORE INSERT ON cache"
+            " BEGIN SELECT RAISE(ABORT, 'blocked by test trigger'); END;";
+
+        if (sqlite3_exec(db, script, nullptr, nullptr, nullptr) != SQLITE_OK)
+        {
+            sqlite3_close(db);
+            return {};
+        }
+
+        sqlite3_close(db);
+        return path;
+    }
+
+    // A view named `cache`: the schema statement and the read queries are fine,
+    // but a write statement cannot even be prepared against it, so the store
+    // refuses to come up at all.
+    std::filesystem::path write_view_backed_store(const std::filesystem::path& path)
+    {
+        sqlite3* db = nullptr;
+        if (sqlite3_open(path.string().c_str(), &db) != SQLITE_OK)
+        {
+            sqlite3_close(db);
+            return {};
+        }
+
+        if (sqlite3_exec(db,
+                         "CREATE VIEW cache AS SELECT 'seed' AS key, 'content' AS content,"
+                         " 999999999999 AS expires_at",
+                         nullptr, nullptr, nullptr) != SQLITE_OK)
+        {
+            sqlite3_close(db);
+            return {};
+        }
+
+        sqlite3_close(db);
+        return path;
+    }
 } // namespace
 
 class SqliteDbTest : public ::testing::Test
@@ -51,20 +104,41 @@ protected:
     std::filesystem::path path_;
 };
 
+// The interface shape is the contract: queries answer, commands act and report
+// only by throwing. A bool creeping back onto any of these is the regression
+// this catches, at compile time, before a caller can ignore it.
+TEST(SqliteDbContract, QueriesAnswerAndCommandsReturnVoid)
+{
+    static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().put("k", "v", 1))>);
+    static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().evict_expired())>);
+    static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().evict_oldest(1))>);
+
+    static_assert(
+        std::is_same_v<decltype(std::declval<const db::SqliteDb&>().get("k")), std::optional<std::string>>);
+    static_assert(std::is_same_v<decltype(std::declval<const db::SqliteDb&>().row_count()), std::size_t>);
+    static_assert(std::is_same_v<decltype(std::declval<const db::SqliteDb&>().size_bytes()), std::size_t>);
+
+    static_assert(std::is_base_of_v<std::runtime_error, db::SqliteError>);
+    SUCCEED();
+}
+
 TEST_F(SqliteDbTest, PutThenGetReturnsTheStoredValue)
 {
     // Regression: get() reset the statement before reading the column, which
     // invalidated the pointer and made every lookup a miss.
     db::SqliteDb db{path_.string()};
-    ASSERT_TRUE(db.put("page:cpp/container/vector", "hello", 300));
+    db.put("page:cpp/container/vector", "hello", 300);
 
     const auto value = db.get("page:cpp/container/vector");
     ASSERT_TRUE(value.has_value());
     EXPECT_EQ(*value, "hello");
 }
 
-TEST_F(SqliteDbTest, MissingKeyReturnsNullopt)
+TEST_F(SqliteDbTest, MissingKeyAnswersNulloptRatherThanFailing)
 {
+    // Absence is an answer. If this threw, the server could not tell "not cached"
+    // from "the store is broken" -- and a throw here fails the test on its own,
+    // which is what the no-throw half used to assert.
     db::SqliteDb db{path_.string()};
     EXPECT_FALSE(db.get("page:absent").has_value());
 }
@@ -72,42 +146,134 @@ TEST_F(SqliteDbTest, MissingKeyReturnsNullopt)
 TEST_F(SqliteDbTest, ExpiredEntryIsNotReturned)
 {
     db::SqliteDb db{path_.string()};
-    ASSERT_TRUE(db.put("page:expired", "stale", -1));
+    db.put("page:expired", "stale", -1);
     EXPECT_FALSE(db.get("page:expired").has_value());
 }
 
 TEST_F(SqliteDbTest, RowCountAndSizeReflectStoredRows)
 {
-    // Regression: size_bytes() and row_count() had the same reset-before-read
-    // bug, so cache eviction could never see the database grow.
+    // Regression: size_bytes() and row_count() had the same reset-before-read bug,
+    // so cache eviction could never see the store grow.
     db::SqliteDb db{path_.string()};
     EXPECT_EQ(db.row_count(), 0u);
     // An empty database still has schema pages, so this only asserts that the
     // value is readable at all (the bug made it a constant 0).
     EXPECT_GT(db.size_bytes(), 0u);
 
-    ASSERT_TRUE(db.put("page:a", std::string(4096, 'x'), 300));
+    db.put("page:a", std::string(4096, 'x'), 300);
     EXPECT_EQ(db.row_count(), 1u);
     EXPECT_GT(db.size_bytes(), 0u);
-
-    ASSERT_TRUE(db.remove("page:a"));
-    EXPECT_EQ(db.row_count(), 0u);
-}
-
-TEST_F(SqliteDbTest, RemoveDeletesTheEntry)
-{
-    db::SqliteDb db{path_.string()};
-    ASSERT_TRUE(db.put("page:removed", "value", 300));
-    ASSERT_TRUE(db.remove("page:removed"));
-    EXPECT_FALSE(db.get("page:removed").has_value());
 }
 
 TEST_F(SqliteDbTest, EvictExpiredDropsStaleRows)
 {
     db::SqliteDb db{path_.string()};
-    ASSERT_TRUE(db.put("page:stale", "value", -1));
-    ASSERT_TRUE(db.evict_expired());
+    db.put("page:stale", "value", -1);
+    db.evict_expired();
     EXPECT_EQ(db.row_count(), 0u);
+}
+
+TEST_F(SqliteDbTest, EvictOldestRemovesTheRequestedCount)
+{
+    db::SqliteDb db{path_.string()};
+    db.put("page:old", "1", 0);   // expires immediately, so it is the oldest
+    db.put("page:middle", "2", 300);
+    db.put("page:new", "3", 100000);
+
+    db.evict_oldest(2);
+
+    EXPECT_EQ(db.row_count(), 1u);
+    EXPECT_TRUE(db.get("page:new").has_value());
+}
+
+TEST_F(SqliteDbTest, BlockedWriteThrowsSqliteError)
+{
+    // The command failed, so it must say so. The old bool meant a caller that
+    // ignored the return treated exactly this as a successful write.
+    const auto path = write_blocked_store(unique_db_path("cppref-sqlite-blocked"));
+    ASSERT_FALSE(path.empty());
+
+    db::SqliteDb db{path.string()};
+
+    std::optional<db::SqliteError> caught;
+    try
+    {
+        db.put("page:x", "y", 300);
+        FAIL() << "expected SqliteError from a blocked insert";
+    }
+    catch (const db::SqliteError& error)
+    {
+        caught = error;
+    }
+
+    ASSERT_TRUE(caught.has_value());
+    EXPECT_EQ(caught->operation(), "put");
+    EXPECT_NE(caught->code(), SQLITE_OK);
+    EXPECT_NE(std::string{caught->what()}.find("blocked by test trigger"), std::string::npos);
+
+    // A failed command leaves the row absent: the trigger aborts the statement, so
+    // nothing half-written is visible afterwards.
+    EXPECT_FALSE(db.get("page:x").has_value());
+
+    remove_db(path);
+}
+
+TEST_F(SqliteDbTest, ViewBackedSchemaThrowsFromTheConstructor)
+{
+    // There is no such thing as a half-built handle. A write statement cannot be
+    // prepared against a view, so the store refuses to open rather than hand back
+    // an object whose commands would all fail.
+    const auto path = write_view_backed_store(unique_db_path("cppref-sqlite-view"));
+    ASSERT_FALSE(path.empty());
+
+    std::optional<db::SqliteError> caught;
+    try
+    {
+        db::SqliteDb db{path.string()};
+        FAIL() << "expected SqliteError for a view-backed schema";
+    }
+    catch (const db::SqliteError& error)
+    {
+        caught = error;
+    }
+
+    ASSERT_TRUE(caught.has_value());
+    EXPECT_EQ(caught->operation(), "prepare put");
+
+    remove_db(path);
+}
+
+TEST_F(SqliteDbTest, UnopenablePathThrowsFromTheConstructor)
+{
+    // There is no such thing as a half-built handle: construction either yields a
+    // usable database or reports why it could not.
+    const auto path = std::filesystem::temp_directory_path() / "cppref-no-such-dir-here" / "leaf.db";
+
+    std::optional<db::SqliteError> caught;
+    try
+    {
+        db::SqliteDb db{path.string()};
+        FAIL() << "expected SqliteError for a path under a missing directory";
+    }
+    catch (const db::SqliteError& error)
+    {
+        caught = error;
+    }
+
+    ASSERT_TRUE(caught.has_value());
+    EXPECT_EQ(caught->operation(), "open");
+}
+
+TEST_F(SqliteDbTest, ErrorCarriesOperationCodeAndText)
+{
+    const db::SqliteError error{"prepare put", SQLITE_ERROR, "no such table: cache"};
+
+    EXPECT_EQ(error.operation(), "prepare put");
+    EXPECT_EQ(error.code(), SQLITE_ERROR);
+    const std::string text{error.what()};
+    EXPECT_NE(text.find("prepare put"), std::string::npos);
+    EXPECT_NE(text.find("no such table: cache"), std::string::npos);
+    EXPECT_NE(text.find(std::to_string(SQLITE_ERROR)), std::string::npos);
 }
 
 class CacheTest : public ::testing::Test
@@ -126,35 +292,32 @@ protected:
     std::filesystem::path path_;
 };
 
+TEST(SqliteDbContract, CacheFollowsTheSameSplit)
+{
+    static_assert(std::is_void_v<decltype(std::declval<const cache::Cache&>().put("k", "v"))>);
+    static_assert(
+        std::is_same_v<decltype(std::declval<const cache::Cache&>().get("k")), std::optional<std::string>>);
+    SUCCEED();
+}
+
 TEST_F(CacheTest, RoundTripThroughCacheLayer)
 {
     cache::Cache cache{path_.string(), 300, 50};
-    ASSERT_TRUE(cache.put("page:cpp/container/map", "content"));
+    cache.put("page:cpp/container/map", "content");
 
     const auto value = cache.get("page:cpp/container/map");
     ASSERT_TRUE(value.has_value());
     EXPECT_EQ(*value, "content");
 }
 
-TEST_F(CacheTest, SizeAndRowCountAreVisibleThroughCacheLayer)
+TEST_F(CacheTest, AbsentKeyAnswersNullopt)
 {
-    cache::Cache cache{path_.string(), 300, 50};
-    ASSERT_TRUE(cache.put("page:x", std::string(8192, 'y')));
-
-    EXPECT_EQ(cache.row_count(), 1u);
-    EXPECT_GT(cache.size_bytes(), 0u);
+    const cache::Cache cache{path_.string(), 300, 50};
+    EXPECT_FALSE(cache.get("page:never-written").has_value());
 }
 
-TEST_F(CacheTest, RemoveThroughCacheLayer)
-{
-    cache::Cache cache{path_.string(), 300, 50};
-    ASSERT_TRUE(cache.put("page:x", "value"));
-    ASSERT_TRUE(cache.remove("page:x"));
-    EXPECT_FALSE(cache.get("page:x").has_value());
-}
-
-// The lookup is a read. It has to be callable through a const reference, and
-// the periodic cleanup it may trigger belongs to it, not to a separate lock
+// The lookup is a read. It has to be callable through a const reference, and the
+// periodic cleanup it may trigger belongs to it, not to a separate lock
 // acquisition.
 TEST_F(CacheTest, GetIsCallableOnAConstCache)
 {
@@ -162,7 +325,7 @@ TEST_F(CacheTest, GetIsCallableOnAConstCache)
                                  std::optional<std::string> (cache::Cache::*)(std::string_view) const>);
 
     cache::Cache cache{path_.string(), 300, 50};
-    ASSERT_TRUE(cache.put("page:const-read", "content"));
+    cache.put("page:const-read", "content");
 
     const cache::Cache& read_only = cache;
 
@@ -174,16 +337,14 @@ TEST_F(CacheTest, GetIsCallableOnAConstCache)
         ASSERT_TRUE(value.has_value()) << "call " << call;
         EXPECT_EQ(*value, "content");
     }
-
-    EXPECT_EQ(cache.row_count(), 1u);
 }
 
-// Readers and one writer under the same mutex: the regression this guards is
-// the gap that used to sit between the eviction lock and the read lock.
+// Readers and one writer under the same mutex: the regression this guards is the
+// gap that used to sit between the eviction lock and the read lock.
 TEST_F(CacheTest, ConcurrentReadersAndWriterSerialise)
 {
     cache::Cache cache{path_.string(), 300, 50};
-    ASSERT_TRUE(cache.put("page:seed", "seeded"));
+    cache.put("page:seed", "seeded");
 
     std::atomic_flag failed{};
     std::vector<std::thread> workers;
@@ -206,7 +367,11 @@ TEST_F(CacheTest, ConcurrentReadersAndWriterSerialise)
     {
         for (int entry = 0; entry < 50; ++entry)
         {
-            if (!cache.put("page:written-" + std::to_string(entry), "content"))
+            try
+            {
+                cache.put("page:written-" + std::to_string(entry), "content");
+            }
+            catch (const std::exception&)
             {
                 failed.test_and_set();
             }
@@ -219,5 +384,90 @@ TEST_F(CacheTest, ConcurrentReadersAndWriterSerialise)
     }
 
     EXPECT_FALSE(failed.test_and_set());
-    EXPECT_EQ(cache.row_count(), 51u);
+
+    for (int entry = 0; entry < 50; ++entry)
+    {
+        EXPECT_TRUE(cache.get("page:written-" + std::to_string(entry)).has_value()) << entry;
+    }
+}
+
+TEST_F(CacheTest, ZeroCheckIntervalIsClampedNotDividedBy)
+{
+    // A zero interval used to reach `count % interval`, which is undefined
+    // behaviour and a crash on most platforms.
+    cache::Cache cache{path_.string(), 300, 50, 0};
+    cache.put("page:k", "v");
+    EXPECT_NO_THROW(cache.get("page:k"));
+    EXPECT_EQ(cache.get("page:k").value_or(""), "v");
+}
+
+TEST_F(CacheTest, OversizedStoreEvictsUnderPressure)
+{
+    // 1 MB cap, roughly 2 MB of content. This is also the guard against the old
+    // "delete one row, re-read the file size, loop" shape, which could never
+    // finish because a DELETE does not shrink a SQLite file.
+    //
+    // Which rows go is not asserted beyond the survivor count: Cache gives every
+    // row the same TTL, so the expires_at ordering has ties and SQLite may break
+    // them either way. Which row always survives is the last one written, since
+    // eviction runs before the insert.
+    cache::Cache cache{path_.string(), 300, 1};
+    const std::string body(256 * 1024, 'x');
+
+    for (int entry = 0; entry < 8; ++entry)
+    {
+        cache.put("page:" + std::to_string(entry), body);
+    }
+
+    size_t survivors = 0;
+    for (int entry = 0; entry < 7; ++entry)
+    {
+        if (cache.get("page:" + std::to_string(entry)).has_value())
+        {
+            ++survivors;
+        }
+    }
+
+    EXPECT_LT(survivors, 7u) << "nothing was evicted despite doubling the cap";
+    EXPECT_TRUE(cache.get("page:7").has_value());
+}
+
+TEST_F(CacheTest, WriteFailurePropagatesAsSqliteError)
+{
+    const auto path = write_blocked_store(unique_db_path("cppref-cache-blocked"));
+    ASSERT_FALSE(path.empty());
+
+    const cache::Cache cache{path.string(), 300, 50};
+
+    // Reads still work against the same store, so this is a command failing and
+    // not the object being unusable. A throw from get() would fail the test by
+    // itself, so there is nothing to swallow here.
+    EXPECT_FALSE(cache.get("page:whatever").has_value());
+    EXPECT_THROW(cache.put("page:x", "y"), db::SqliteError);
+
+    remove_db(path);
+}
+
+TEST_F(CacheTest, UnusableStoreThrowsFromTheConstructor)
+{
+    const auto path = write_view_backed_store(unique_db_path("cppref-cache-view"));
+    ASSERT_FALSE(path.empty());
+
+    // Written with a try/catch rather than EXPECT_THROW: the constructor's own
+    // argument list contains commas, which the macro would read as its own
+    // argument separators.
+    bool threw = false;
+    try
+    {
+        const cache::Cache cache{path.string(), 300, 50};
+        (void)cache;
+    }
+    catch (const db::SqliteError&)
+    {
+        threw = true;
+    }
+
+    EXPECT_TRUE(threw) << "a store whose statements cannot be prepared must not construct";
+
+    remove_db(path);
 }

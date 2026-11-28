@@ -74,16 +74,17 @@ src/
 │   │   — fix_urls(), fix_cpp_spacing(), noise filtering
 ├── config/                   — JSON config file loader
 ├── cache/                    — TTL-based SQLite cache wrapper
-│   ├── get()                 — mutex-locked, evict_expired every 50 calls
-│   ├── put()                 — eviction before insert, size-based
-│   └── evict_expired()       — periodic TTL cleanup
-├── db/                       — SQLite database layer (WAL mode)
-│   ├── get()                 — filtered by expires_at > now
-│   ├── put()                 — INSERT OR REPLACE with TTL
-│   ├── evict_oldest()        — DELETE oldest rows by expires_at
-│   ├── evict_expired()       — DELETE WHERE expires_at <= now
-│   ├── checkpoint()          — PASSIVE WAL checkpoint
-│   └── row_count()           — SELECT COUNT(*)
+│   ├── get()                 — query; mutex-locked, sweeps expired rows every
+│   │                          evict_check_interval calls
+│   └── put()                  — command; evicts to fit, then inserts
+├── db/                       — SQLite database layer (WAL mode), CQS interface
+│   ├── get()                  — query: SELECT ... WHERE expires_at > now
+│   ├── size_bytes()           — query: page_count * page_size
+│   ├── row_count()            — query: SELECT COUNT(*)
+│   ├── put()                  — command: INSERT OR REPLACE with TTL
+│   ├── evict_oldest()         — command: DELETE oldest rows by expires_at
+│   ├── evict_expired()        — command: DELETE WHERE expires_at <= now
+│   └── SqliteError            — thrown by any operation that could not run
 └── thread_pool/              — Async task queue (future-based)
     ├── submit()              — template method, returns std::future
     ├── wait_all()            — blocks until all tasks complete
@@ -161,14 +162,14 @@ evidence.
 - **HTTP client**: `std::mutex` protects the shared `httplib::Client`
   during `Get()` calls. The client is a `unique_ptr` created once in the
   constructor.
-- **Cache**: every operation is `const` and takes the same `mutable
-  std::mutex` — `get`, `put`, `remove`, `evict_expired`, `size_bytes`,
-  `row_count`. The store is `SqliteDb`, a handle whose methods are all `const`
-  because the writes go through the `sqlite3*` pointer, so `const` here means
-  "the Cache object does not change", not "the database does not change".
-  `get()` takes the lock once, covering the periodic TTL sweep and the read
-  together; taking it twice left a gap for a concurrent `put()`.
-  `get_call_count_` is a `mutable std::atomic`: a sample counter, not state.
+- **Cache**: its two operations — the `get()` query and the `put()` command — are
+  `const` and take the same `mutable std::mutex`. `get()` takes the lock once,
+  covering the periodic TTL sweep and the read together; taking it twice left a
+  gap for a concurrent `put()`. The store is `SqliteDb`, a handle whose methods
+  are all `const` because the writes go through the `sqlite3*` pointer, so
+  `const` here means "the Cache object does not change", not "the database does
+  not change". `get_call_count_` is a `mutable std::atomic`: a sample counter,
+  not state.
 - **Server logging**: `static std::mutex log_mutex_` prevents interleaved
   output from concurrent thread pool workers. `log_message` takes a
   `std::string_view`, and messages are built with `std::format`.
@@ -248,13 +249,20 @@ evidence.
 
 ### Cache Eviction
 
-- **Before insert**: size check and eviction happen before `put()` to
-  prevent exceeding `max_size_mb`.
-- **Row-count-based**: `to_evict = (overage * 11) / (avg_row_size * 10)`
-  — estimates average row size from current total size / row count,
-  evicts enough rows to cover the overage with 10% headroom.
-- **TTL expiration**: `evict_expired()` is called automatically every 50
-  `get()` calls via an atomic counter.
+- **Before insert**: `put()` runs `evict_expired()`, then `enforce_size_limit()`,
+  then inserts, so the store is brought under `max_size_mb` before the new row
+  lands.
+- **Counted once, not looped**: `rows_to_evict = min(rows, ceil(overage /
+  avg_row_bytes) + 1 + rows / 10)`, with `avg_row_bytes = max(used / rows, 1)`.
+  The previous shape deleted one row and re-read the size in a loop, and since
+  `size_bytes()` is the file and `DELETE` does not shrink a file, an exhausted
+  table left it spinning forever without reclaiming anything.
+- **Empty-but-large store**: if `rows == 0` the pass returns. Pages that are
+  free but still allocated to the file are a `VACUUM` question, not one to make
+  mid-request.
+- **TTL expiration**: `evict_expired()` also runs every `evict_check_interval`
+  `get()` calls (default 50) via an atomic counter; a zero interval is clamped
+  to 1 rather than becoming a division by zero.
 
 ### HTTP Client
 
@@ -377,6 +385,37 @@ Two rules keep the SQLite layer honest, both of them learned the hard way:
   constructor leaked roughly 170 KB: 5 000 failures reached 850 MB of resident
   memory, and LeakSanitizer counted 36.7 MB of indirect leakage in 300 objects.
   With it, the loop is flat at 3 MB and the sanitizer is silent.
+
+### Command Query Separation
+
+`SqliteDb` and `Cache` are split by whether they answer or act, and the split is
+visible in the signatures rather than in a comment:
+
+- **Queries** return a value and change nothing: `get()` →
+  `std::optional<std::string>`, `size_bytes()` and `row_count()` → `size_t`.
+- **Commands** act and return nothing: `put()`, `evict_expired()`,
+  `evict_oldest()`, `Cache::put()` are all `void`.
+- **Failure is an exception**, `db::SqliteError`, carrying the operation name, the
+  sqlite3 result code and sqlite3's own message. Nothing returns `bool` any more,
+  so there is no return value to drop on the floor — which is precisely how the
+  `get()` reset-before-read bug survived: every caller was content that nothing
+  crashed.
+- **Absence is not failure.** A key that is missing or expired answers
+  `std::nullopt`; only an operation that could not run throws. Conflating them
+  would make the server unable to tell a cache miss from a broken store, and it
+  would turn every miss into an exception on a path that runs for all traffic.
+- **`Server` owns the policy at the boundary.** A failed cache *read* is logged
+  and treated as a miss — the page is one network round trip away. A failed cache
+  *write* is logged and the parsed content is served anyway: the request
+  succeeded, and the cache is best-effort. Each has its own `try`, so a storage
+  fault can never be mislabelled as a parser error.
+
+Deleted as unused: `SqliteDb::checkpoint()` (no caller anywhere, including
+tests), `SqliteDb::remove()`, `Cache::remove()`, `Cache::evict_expired()`,
+`Cache::size_bytes()`, `Cache::row_count()` (none had a production caller;
+`Cache::put()` reaches the store's own size and count queries directly). The
+equivalent behaviour is still covered at the layer where it lives —
+`SqliteDbTest.EvictExpiredDropsStaleRows` and `RowCountAndSizeReflectStoredRows`.
 
 ## Signals
 

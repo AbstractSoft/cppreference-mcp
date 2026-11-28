@@ -377,16 +377,28 @@ namespace cppreference::server
 
         if (config_.get_cache_config().enabled)
         {
-            auto cached = cache_.get("page:" + title);
-            if (cached.has_value())
+            // A cache that cannot be read is a cache miss, not a failed request:
+            // the page is one network round trip away either way. The distinction
+            // is logged, because "miss" and "the store is broken" want different
+            // answers from whoever is reading the logs.
+            try
             {
-                content = std::move(cached.value());
-                has_cache = true;
-                log_message(std::format("Cache hit for: {}", title));
+                const auto cached = cache_.get("page:" + title);
+
+                if (cached.has_value())
+                {
+                    content = std::move(*cached);
+                    has_cache = true;
+                    log_message(std::format("Cache hit for: {}", title));
+                }
+                else
+                {
+                    log_message(std::format("Cache miss for: {}", title));
+                }
             }
-            else
+            catch (const std::exception& e)
             {
-                log_message(std::format("Cache miss for: {}", title));
+                log_message(std::format("Cache read failed for \"{}\": {}", title, e.what()));
             }
         }
 
@@ -399,9 +411,22 @@ namespace cppreference::server
                 try
                 {
                     content = cppreference::parser::convert_html_to_markdown(html);
+
                     if (config_.get_cache_config().enabled)
                     {
-                        cache_.put("page:" + title, content);
+                        // Its own boundary: a page that parsed fine must not turn
+                        // into an error response because the cache rejected the
+                        // write. Nothing here rethrows, so the outer catch below
+                        // stays a parser-only report.
+                        try
+                        {
+                            cache_.put("page:" + title, content);
+                        }
+                        catch (const std::exception& e)
+                        {
+                            log_message(std::format("Cache write failed for \"{}\": {}", title,
+                                                    e.what()));
+                        }
                     }
                 }
                 catch (const std::exception& e)
