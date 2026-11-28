@@ -18,14 +18,14 @@ namespace cppreference::db
         SqliteDb(SqliteDb&&) = delete;
         SqliteDb& operator=(SqliteDb&&) = delete;
 
-        [[nodiscard]] std::optional<std::string> get(std::string_view key);
-        [[nodiscard]] bool put(std::string_view key, std::string_view value, int64_t ttl_seconds);
-        [[nodiscard]] bool remove(std::string_view key);
-        [[nodiscard]] bool evict_expired();
-        [[nodiscard]] bool evict_oldest(size_t count);
-        void checkpoint();
-        [[nodiscard]] size_t size_bytes();
-        [[nodiscard]] size_t row_count();
+        [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
+        [[nodiscard]] bool put(std::string_view key, std::string_view value, int64_t ttl_seconds) const;
+        [[nodiscard]] bool remove(std::string_view key) const;
+        [[nodiscard]] bool evict_expired() const;
+        [[nodiscard]] bool evict_oldest(size_t count) const;
+        void checkpoint() const;
+        [[nodiscard]] size_t size_bytes() const;
+        [[nodiscard]] size_t row_count() const;
 
     private:
         static int64_t now_seconds();

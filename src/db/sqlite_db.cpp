@@ -61,9 +61,9 @@ namespace cppreference::db
 
     void SqliteDb::init()
     {
-       int result = sqlite3_open_v2(path_.c_str(), &db_,
-                                      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
-                                      nullptr);
+        int result = sqlite3_open_v2(path_.c_str(), &db_,
+                                     SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                                     nullptr);
         if (result != SQLITE_OK)
         {
             throw std::runtime_error(std::string{"Cannot open SQLite database: "} + sqlite3_errmsg(db_));
@@ -138,22 +138,22 @@ namespace cppreference::db
         }
     }
 
-    std::optional<std::string> SqliteDb::get(std::string_view key)
+    std::optional<std::string> SqliteDb::get(const std::string_view key) const
     {
-        int64_t now = now_seconds();
+        const int64_t now = now_seconds();
 
         sqlite3_bind_text(stmt_get_, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(stmt_get_, 2, now);
 
-        int result = sqlite3_step(stmt_get_);
+        const int result = sqlite3_step(stmt_get_);
 
         // The column pointer is only valid until the statement is reset, so
         // copy the value out before resetting.
         std::optional<std::string> content;
         if (result == SQLITE_ROW)
         {
-            const char* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt_get_, 0));
-            if (text != nullptr)
+            if (const char* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt_get_, 0));
+                text != nullptr)
             {
                 content = std::string{text};
             }
@@ -165,15 +165,15 @@ namespace cppreference::db
         return content;
     }
 
-    bool SqliteDb::put(std::string_view key, std::string_view value, int64_t ttl_seconds)
+    bool SqliteDb::put(const std::string_view key, const std::string_view value, const int64_t ttl_seconds) const
     {
-        int64_t expires_at = now_seconds() + ttl_seconds;
+        const int64_t expires_at = now_seconds() + ttl_seconds;
 
         sqlite3_bind_text(stmt_put_, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt_put_, 2, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
         sqlite3_bind_int64(stmt_put_, 3, expires_at);
 
-        int result = sqlite3_step(stmt_put_);
+        const int result = sqlite3_step(stmt_put_);
 
         sqlite3_reset(stmt_put_);
         sqlite3_clear_bindings(stmt_put_);
@@ -181,11 +181,11 @@ namespace cppreference::db
         return (result == SQLITE_OK) || (result == SQLITE_DONE);
     }
 
-    bool SqliteDb::remove(std::string_view key)
+    bool SqliteDb::remove(std::string_view key) const
     {
         sqlite3_bind_text(stmt_remove_, 1, key.data(), static_cast<int>(key.size()), SQLITE_TRANSIENT);
 
-        int result = sqlite3_step(stmt_remove_);
+        const int result = sqlite3_step(stmt_remove_);
 
         sqlite3_reset(stmt_remove_);
         sqlite3_clear_bindings(stmt_remove_);
@@ -193,13 +193,13 @@ namespace cppreference::db
         return (result == SQLITE_OK) || (result == SQLITE_DONE);
     }
 
-    bool SqliteDb::evict_expired()
+    bool SqliteDb::evict_expired() const
     {
-        int64_t now = now_seconds();
+        const int64_t now = now_seconds();
 
         sqlite3_bind_int64(stmt_evict_expired_, 1, now);
 
-        int result = sqlite3_step(stmt_evict_expired_);
+        const int result = sqlite3_step(stmt_evict_expired_);
 
         sqlite3_reset(stmt_evict_expired_);
         sqlite3_clear_bindings(stmt_evict_expired_);
@@ -207,11 +207,11 @@ namespace cppreference::db
         return (result == SQLITE_OK) || (result == SQLITE_DONE);
     }
 
-    bool SqliteDb::evict_oldest(size_t count)
+    bool SqliteDb::evict_oldest(const size_t count) const
     {
         sqlite3_bind_int64(stmt_evict_oldest_, 1, static_cast<int64_t>(count));
 
-        int result = sqlite3_step(stmt_evict_oldest_);
+        const int result = sqlite3_step(stmt_evict_oldest_);
 
         sqlite3_reset(stmt_evict_oldest_);
         sqlite3_clear_bindings(stmt_evict_oldest_);
@@ -219,16 +219,16 @@ namespace cppreference::db
         return (result == SQLITE_OK) || (result == SQLITE_DONE);
     }
 
-    void SqliteDb::checkpoint()
+    void SqliteDb::checkpoint() const
     {
         int pn_log = 0;
         int pn_ckpt = 0;
         sqlite3_wal_checkpoint_v2(db_, "main", SQLITE_CHECKPOINT_PASSIVE, &pn_log, &pn_ckpt);
     }
 
-    std::size_t SqliteDb::size_bytes()
+    std::size_t SqliteDb::size_bytes() const
     {
-        int result = sqlite3_step(stmt_size_);
+        const int result = sqlite3_step(stmt_size_);
 
         // Read before reset: sqlite3_reset invalidates column values.
         std::size_t bytes = 0;
@@ -242,9 +242,9 @@ namespace cppreference::db
         return bytes;
     }
 
-    std::size_t SqliteDb::row_count()
+    std::size_t SqliteDb::row_count() const
     {
-        int result = sqlite3_step(stmt_row_count_);
+        const int result = sqlite3_step(stmt_row_count_);
 
         // Read before reset: sqlite3_reset invalidates column values.
         std::size_t rows = 0;
