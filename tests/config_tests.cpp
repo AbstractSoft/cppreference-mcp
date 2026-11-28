@@ -47,36 +47,56 @@ namespace
             ("cppreference-mcp-config-" + std::to_string(counter++) + ".json");
     }
 
-    void expect_rejects(const std::string& body, const std::string& expected_in_message)
+    // A config file on disk that deletes itself when the enclosing expression
+    // ends, so a test cannot leak one.
+    class TempConfig
     {
-        const auto path = temp_config_path();
+    public:
+        explicit TempConfig(const std::string& body)
+            : path_{temp_config_path()}
         {
-            std::ofstream stream{path};
+            std::ofstream stream{path_};
             stream << body;
         }
 
+        ~TempConfig()
+        {
+            std::filesystem::remove(path_);
+        }
+
+        TempConfig(const TempConfig&) = delete;
+        TempConfig& operator=(const TempConfig&) = delete;
+        TempConfig(TempConfig&&) = delete;
+        TempConfig& operator=(TempConfig&&) = delete;
+
+        [[nodiscard]] std::string path() const
+        {
+            return path_.string();
+        }
+
+    private:
+        std::filesystem::path path_;
+    };
+
+    void expect_rejects(const std::string& body, const std::string& expected_in_message)
+    {
+        const TempConfig file{body};
+
         try
         {
-            Config{path.string()};
-            std::filesystem::remove(path);
+            Config{file.path()};
             FAIL() << "expected std::runtime_error for " << expected_in_message;
         }
         catch (const std::runtime_error& error)
         {
-            std::filesystem::remove(path);
             EXPECT_NE(std::string{error.what()}.find(expected_in_message), std::string::npos) << error.what();
         }
     }
 
     void expect_accepts(const std::string& body)
     {
-        const auto path = temp_config_path();
-        {
-            std::ofstream stream{path};
-            stream << body;
-        }
-        EXPECT_NO_THROW(Config{path.string()});
-        std::filesystem::remove(path);
+        const TempConfig file{body};
+        EXPECT_NO_THROW(Config{file.path()});
     }
 } // namespace
 
@@ -96,13 +116,9 @@ TEST(ConfigTypes, ValidatedFieldsAreUnsigned)
 
 TEST(ConfigTest, ReadsAValidDocument)
 {
-    const auto path = temp_config_path();
-    {
-        std::ofstream stream{path};
-        stream << base_document();
-    }
+    const TempConfig file{base_document()};
 
-    const Config cfg{path.string()};
+    const Config cfg{file.path()};
     EXPECT_TRUE(cfg.get_cache_config().enabled);
     EXPECT_EQ(cfg.get_cache_config().default_ttl_seconds, 300u);
     EXPECT_EQ(cfg.get_cache_config().max_size_mb, 50u);
@@ -110,8 +126,6 @@ TEST(ConfigTest, ReadsAValidDocument)
     EXPECT_EQ(cfg.get_client_config().max_retries, 3u);
     EXPECT_EQ(cfg.get_server_config().thread_pool_size, 10u);
     EXPECT_EQ(cfg.get_server_config().http_port, 8082u);
-
-    std::filesystem::remove(path);
 }
 
 TEST(ConfigTest, AcceptsBothRangeEdges)
@@ -261,4 +275,70 @@ TEST(ConfigTest, RejectsNegativeThreadPoolSize)
 TEST(ConfigTest, RejectsNegativeHttpPort)
 {
     expect_rejects(with_value("server", "http_port", -1), "server.http_port");
+}
+
+// ── Defaults for keys the file leaves out ────────────────────────────────────
+//
+// The default values live in config.cpp, not on the config structs, and they
+// reach the structs by seeding the document before the read. These tests are
+// what keeps that indirection honest: a default that was only moved and not
+// applied shows up here as zero, false or empty.
+
+TEST(ConfigTest, EmptyDocumentUsesEveryDefault)
+{
+    const Config cfg{TempConfig{"{}"}.path()};
+
+    EXPECT_TRUE(cfg.get_cache_config().enabled);
+    EXPECT_EQ(cfg.get_cache_config().path, "./cache.db");
+    EXPECT_EQ(cfg.get_cache_config().default_ttl_seconds, 300u);
+    EXPECT_EQ(cfg.get_cache_config().max_size_mb, 50u);
+
+    EXPECT_EQ(cfg.get_client_config().base_url, "https://en.cppreference.com");
+    EXPECT_EQ(cfg.get_client_config().timeout_seconds, 10u);
+    EXPECT_EQ(cfg.get_client_config().rate_limit_retry_delay_ms, 1000u);
+    EXPECT_EQ(cfg.get_client_config().max_retries, 3u);
+
+    EXPECT_FALSE(cfg.get_content_config().dump_files);
+
+    EXPECT_EQ(cfg.get_server_config().thread_pool_size, 10u);
+    EXPECT_EQ(cfg.get_server_config().http_port, 8082u);
+}
+
+TEST(ConfigTest, MissingSectionsUseTheirDefaults)
+{
+    // A section the file never mentions is not an error: every leaf in it falls
+    // back to its default.
+    const Config cfg{TempConfig{R"({ "server": { "http_port": 9000 } })"}.path()};
+
+    EXPECT_EQ(cfg.get_server_config().http_port, 9000u);
+    EXPECT_EQ(cfg.get_server_config().thread_pool_size, 10u);
+    EXPECT_EQ(cfg.get_cache_config().default_ttl_seconds, 300u);
+    EXPECT_EQ(cfg.get_client_config().max_retries, 3u);
+}
+
+TEST(ConfigTest, MissingFieldInsideASectionUsesItsDefault)
+{
+    auto document = nlohmann::json::parse(base_document());
+    document["cache"].erase("max_size_mb");
+    document["client"].erase("base_url");
+
+    const Config cfg{TempConfig{document.dump()}.path()};
+
+    EXPECT_EQ(cfg.get_cache_config().max_size_mb, 50u);
+    EXPECT_EQ(cfg.get_client_config().base_url, "https://en.cppreference.com");
+    // Sibling keys the file did write are untouched by the seeding.
+    EXPECT_EQ(cfg.get_cache_config().default_ttl_seconds, 300u);
+    EXPECT_EQ(cfg.get_cache_config().path, "./t.db");
+}
+
+TEST(ConfigTest, SectionWrittenAsNullIsRejected)
+{
+    // The key is present, so no default is seeded into it, and null is not a
+    // bool. The failure must not be papered over by the default.
+    expect_rejects(with_value("cache", "enabled", nullptr), "Field 'enabled'");
+}
+
+TEST(ConfigTest, NonObjectSectionIsRejected)
+{
+    expect_rejects(R"({ "cache": 5 })", "cache");
 }

@@ -278,8 +278,10 @@ System:
 ## Configuration
 
 `config.json` is copied to the output directory alongside the binary on
-every build. Required sections: `cache`, `client`, `content`, `server`.
-All validated at startup.
+every build. Sections and keys are both optional: `cache`, `client`,
+`content` and `server` all fall back to their defaults, and so does any
+single key inside them. Everything that is present is validated at
+startup.
 
 A `config.json` in the working directory takes precedence; otherwise the
 copy next to the executable is used.
@@ -303,6 +305,13 @@ copy next to the executable is used.
 }
 ```
 
+- Default values live in `config.cpp`, not on the `*Config` structs in
+  `config.hpp`. `apply_defaults()` writes each one into the loaded document
+  for any key the file left out (`set_if_absent()`), and only then does the
+  reflectable read run, so the file wins wherever it speaks and the struct
+  fields never stand in for a default. A `static_assert` pins every numeric
+  default inside its own range: a default outside its bounds would be a
+  startup failure no config file could write away.
 - Every validated value must be positive; the bounds are `size_t` and each
   field has a lower and an upper limit (`config.cpp`, `require_range()`):
   `default_ttl_seconds` 1..86400, `max_size_mb` 1..1024,

@@ -8,12 +8,16 @@
 
 namespace cppreference::config
 {
+    // These structs carry no default values. Every default lives in config.cpp
+    // next to the validation bounds it has to agree with, and Config::Config
+    // writes each one into the document before the reflectable read, so a field
+    // is always assigned and never left to stand in for a default.
     struct CacheConfig : Reflectable<CacheConfig>
     {
-        bool enabled = true;
-        std::string path = "./cache.db";
-        size_t default_ttl_seconds = 300;
-        size_t max_size_mb = 50;
+        bool enabled;
+        std::string path;
+        size_t default_ttl_seconds;
+        size_t max_size_mb;
 
         static constexpr auto fields()
         {
@@ -28,10 +32,10 @@ namespace cppreference::config
 
     struct ClientConfig : Reflectable<ClientConfig>
     {
-        std::string base_url = "https://en.cppreference.com";
-        size_t timeout_seconds = 10;
-        size_t rate_limit_retry_delay_ms = 1000;
-        size_t max_retries = 3;
+        std::string base_url;
+        size_t timeout_seconds;
+        size_t rate_limit_retry_delay_ms;
+        size_t max_retries;
 
         static constexpr auto fields()
         {
@@ -46,7 +50,7 @@ namespace cppreference::config
 
     struct ContentConfig : Reflectable<ContentConfig>
     {
-        bool dump_files = false;
+        bool dump_files;
 
         static constexpr auto fields()
         {
@@ -58,8 +62,8 @@ namespace cppreference::config
 
     struct ServerConfig : Reflectable<ServerConfig>
     {
-        size_t thread_pool_size = 10;
-        unsigned int http_port = 8082;
+        size_t thread_pool_size;
+        unsigned int http_port;
 
         static constexpr auto fields()
         {
