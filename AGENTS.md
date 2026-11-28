@@ -161,11 +161,17 @@ evidence.
 - **HTTP client**: `std::mutex` protects the shared `httplib::Client`
   during `Get()` calls. The client is a `unique_ptr` created once in the
   constructor.
-- **Cache**: `std::mutex` serializes all
-  `get`/`put`/`remove`/`evict_expired`/`size_bytes`/`row_count` calls.
-  `get_call_count_` is `std::atomic`.
+- **Cache**: every operation is `const` and takes the same `mutable
+  std::mutex` — `get`, `put`, `remove`, `evict_expired`, `size_bytes`,
+  `row_count`. The store is `SqliteDb`, a handle whose methods are all `const`
+  because the writes go through the `sqlite3*` pointer, so `const` here means
+  "the Cache object does not change", not "the database does not change".
+  `get()` takes the lock once, covering the periodic TTL sweep and the read
+  together; taking it twice left a gap for a concurrent `put()`.
+  `get_call_count_` is a `mutable std::atomic`: a sample counter, not state.
 - **Server logging**: `static std::mutex log_mutex_` prevents interleaved
-  output from concurrent thread pool workers.
+  output from concurrent thread pool workers. `log_message` takes a
+  `std::string_view`, and messages are built with `std::format`.
 - **Thread pool**: Worker threads process `handle_tools_call_sync` tasks with
   a timeout of `client::caller_wait_timeouts` × client timeout. The client
   stops retrying on its own, shorter budget (see *Rate Limit Handling*), so

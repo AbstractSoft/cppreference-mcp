@@ -7,6 +7,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 
 #include "cache/cache.hpp"
 #include "client/client.hpp"
@@ -31,7 +32,7 @@ namespace cppreference::server
 
     private:
         nlohmann::json handle_tools_call_sync(const nlohmann::json& params);
-        void log_message(const char* message);
+        void log_message(std::string_view message);
 
         config::Config config_;
         client::Client client_;

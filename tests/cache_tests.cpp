@@ -3,9 +3,14 @@
 #include "cache/cache.hpp"
 #include "db/sqlite_db.hpp"
 
+#include <atomic>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <type_traits>
+#include <vector>
 #include <unistd.h>
 
 using namespace cppreference;
@@ -145,4 +150,73 @@ TEST_F(CacheTest, RemoveThroughCacheLayer)
     ASSERT_TRUE(cache.put("page:x", "value"));
     ASSERT_TRUE(cache.remove("page:x"));
     EXPECT_FALSE(cache.get("page:x").has_value());
+}
+
+// The lookup is a read. It has to be callable through a const reference, and
+// the periodic cleanup it may trigger belongs to it, not to a separate lock
+// acquisition.
+TEST_F(CacheTest, GetIsCallableOnAConstCache)
+{
+    static_assert(std::is_same_v<decltype(&cache::Cache::get),
+                                 std::optional<std::string> (cache::Cache::*)(std::string_view) const>);
+
+    cache::Cache cache{path_.string(), 300, 50};
+    ASSERT_TRUE(cache.put("page:const-read", "content"));
+
+    const cache::Cache& read_only = cache;
+
+    // Past the default check interval of 50, so the eviction branch runs on the
+    // last iteration and the entry is still there afterwards.
+    for (int call = 0; call < 51; ++call)
+    {
+        const auto value = read_only.get("page:const-read");
+        ASSERT_TRUE(value.has_value()) << "call " << call;
+        EXPECT_EQ(*value, "content");
+    }
+
+    EXPECT_EQ(cache.row_count(), 1u);
+}
+
+// Readers and one writer under the same mutex: the regression this guards is
+// the gap that used to sit between the eviction lock and the read lock.
+TEST_F(CacheTest, ConcurrentReadersAndWriterSerialise)
+{
+    cache::Cache cache{path_.string(), 300, 50};
+    ASSERT_TRUE(cache.put("page:seed", "seeded"));
+
+    std::atomic_flag failed{};
+    std::vector<std::thread> workers;
+
+    for (int reader = 0; reader < 4; ++reader)
+    {
+        workers.emplace_back([&cache, &failed]
+        {
+            for (int call = 0; call < 250; ++call)
+            {
+                if (!cache.get("page:seed").has_value())
+                {
+                    failed.test_and_set();
+                }
+            }
+        });
+    }
+
+    workers.emplace_back([&cache, &failed]
+    {
+        for (int entry = 0; entry < 50; ++entry)
+        {
+            if (!cache.put("page:written-" + std::to_string(entry), "content"))
+            {
+                failed.test_and_set();
+            }
+        }
+    });
+
+    for (auto& worker : workers)
+    {
+        worker.join();
+    }
+
+    EXPECT_FALSE(failed.test_and_set());
+    EXPECT_EQ(cache.row_count(), 51u);
 }

@@ -25,12 +25,12 @@ namespace cppreference::cache
         Cache(Cache&&) = delete;
         Cache& operator=(Cache&&) = delete;
 
-        std::optional<std::string> get(std::string_view key);
-        bool put(std::string_view key, std::string_view value);
-        bool remove(std::string_view key);
-        void evict_expired();
-        std::size_t size_bytes();
-        std::size_t row_count();
+        std::optional<std::string> get(std::string_view key) const;
+        bool put(std::string_view key, std::string_view value) const;
+        bool remove(std::string_view key) const;
+        void evict_expired() const;
+        std::size_t size_bytes() const;
+        std::size_t row_count() const;
 
     private:
         int64_t ttl_seconds_;
@@ -38,7 +38,9 @@ namespace cppreference::cache
         std::size_t evict_check_interval_;
         std::unique_ptr<db::SqliteDb> db_;
         mutable std::mutex mutex_;
-        std::atomic<int64_t> get_call_count_{0};
+        // Mutable because it only samples how often to run a cleanup pass: which
+        // call number this is says nothing about what the cache holds.
+        mutable std::atomic<int64_t> get_call_count_{0};
     };
 } // namespace cppreference::cache
 

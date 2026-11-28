@@ -4,6 +4,7 @@
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
@@ -183,7 +184,7 @@ namespace cppreference::server
                       try {
                           return handle_tools_call_sync(params);
                       } catch (const std::exception& e) {
-                          log_message((std::string{"Exception in handle_tools_call_sync: "} + e.what()).c_str());
+                          log_message(std::format("Exception in handle_tools_call_sync: {}", e.what()));
                           throw;
                       }
                   });
@@ -281,8 +282,8 @@ namespace cppreference::server
         // because configuration requires http_port in 1024..65535. The stdio
         // transport was removed, along with port 0, which used to select it.
         const unsigned int http_port = config_.get_server_config().http_port;
-        log_message((std::string{"HTTP server starting on port "} + std::to_string(http_port)).c_str());
-        log_message((std::string{"Cache initialized: "} + config_.get_cache_config().path).c_str());
+        log_message(std::format("HTTP server starting on port {}", http_port));
+        log_message(std::format("Cache initialized: {}", config_.get_cache_config().path));
 
         signal(SIGINT, shutdown_handler);
         signal(SIGTERM, shutdown_handler);
@@ -328,7 +329,7 @@ namespace cppreference::server
             title = title_opt.value();
             if (retries > 0)
             {
-                log_message((std::string{"Search succeeded after "} + std::to_string(retries) + " retries").c_str());
+                log_message(std::format("Search succeeded after {} retries", retries));
             }
         }
         else
@@ -336,16 +337,12 @@ namespace cppreference::server
             title = query_to_title(query);
             if (retries > 0)
             {
-                log_message((std::string{"Search failed for \""} + search_query +
-                             "\" after " + std::to_string(retries) +
-                             " retries, using fallback title: " + title)
-                                .c_str());
+                log_message(std::format("Search failed for \"{}\" after {} retries, using fallback title: {}",
+                                    search_query, retries, title));
             }
             else
             {
-                log_message((std::string{"No search results for \""} + search_query +
-                             "\", using fallback title: " + title)
-                                .c_str());
+                log_message(std::format("No search results for \"{}\", using fallback title: {}", search_query, title));
             }
         }
 
@@ -360,11 +357,11 @@ namespace cppreference::server
             {
                 content = std::move(cached.value());
                 has_cache = true;
-                log_message((std::string{"Cache hit for: "} + title).c_str());
+                log_message(std::format("Cache hit for: {}", title));
             }
             else
             {
-                log_message((std::string{"Cache miss for: "} + title).c_str());
+                log_message(std::format("Cache miss for: {}", title));
             }
         }
 
@@ -380,7 +377,7 @@ namespace cppreference::server
                         cache_.put("page:" + title, content);
                     }
                 } catch (const std::exception& e) {
-                    log_message((std::string{"Parser error: "} + e.what()).c_str());
+                    log_message(std::format("Parser error: {}", e.what()));
                     content = "Error parsing documentation: " + std::string(e.what());
                 }
             }
@@ -405,9 +402,9 @@ namespace cppreference::server
                 std::ofstream(markdown_path) << content;
                 std::ofstream(html_path) << html;
 
-                log_message((std::string{"Dumped: "} + markdown_path + ", and " + html_path).c_str());
+                log_message(std::format("Dumped: {}, and {}", markdown_path, html_path));
             } catch (const std::exception& e) {
-                log_message((std::string{"File dump error: "} + e.what()).c_str());
+                log_message(std::format("File dump error: {}", e.what()));
             }
         }
 
@@ -422,7 +419,7 @@ namespace cppreference::server
         };
     }
 
-    void Server::log_message(const char* message)
+    void Server::log_message(const std::string_view message)
     {
         std::lock_guard<std::mutex> lock{log_mutex_};
         std::cerr << message << '\n';
