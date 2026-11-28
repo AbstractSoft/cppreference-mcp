@@ -30,7 +30,6 @@ namespace cppreference::server
         void shutdown();
 
     private:
-        void handle_http_request(const httplib::Request& req, httplib::Response& res);
         nlohmann::json handle_tools_call_sync(const nlohmann::json& params);
         void log_message(const char* message);
 

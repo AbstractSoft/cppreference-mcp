@@ -47,7 +47,7 @@ int main()
     {
         if (auto exe_dir = get_exe_dir(); !exe_dir.empty())
         {
-            if (auto fallback_path = exe_dir + "/config.json"; std::filesystem::exists(fallback_path))
+            if (auto fallback_path = exe_dir + "/" + config_path; std::filesystem::exists(fallback_path))
             {
                 config_path = fallback_path;
             }

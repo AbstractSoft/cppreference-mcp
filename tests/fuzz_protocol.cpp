@@ -28,67 +28,53 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, const std::size_
 
     FuzzedDataProvider provider{data, size};
 
-    // Alternate between raw bytes and a well-formed envelope carrying the bytes,
-    // so the fuzzed input reaches the validation branches instead of only the
-    // JSON parser.
+    // Consume every structured decision first. ConsumeRemainingBytesAsString()
+    // takes everything that is left, so the raw payload has to come last:
+    // otherwise every later Consume* call sees an empty provider, the envelope
+    // degenerates to a fixed shape, and the harness only exercises the JSON
+    // parser instead of the era split and the validation branches.
     const bool wrap_in_envelope = provider.ConsumeBool();
 
-    nlohmann::json request = nlohmann::json::parse(provider.ConsumeBytesAsString(size),
-                                                   nullptr, /*allow_exceptions=*/false);
-    if (request.is_discarded())
+    const int id = provider.ConsumeIntegralInRange<int>(0, 4);
+    const std::string method = provider.PickValueInArray({
+        std::string{""}, std::string{"initialize"}, std::string{"server/discover"},
+        std::string{"tools/list"}, std::string{"tools/call"}, std::string{"ping"},
+        std::string{"notifications/initialized"}, std::string{"resources/list"},
+        std::string{"unknown/method"}
+    });
+
+    nlohmann::json params = nlohmann::json::object();
+    if (provider.ConsumeBool())
     {
-        if (!wrap_in_envelope)
+        nlohmann::json meta = nlohmann::json::object();
+        if (provider.ConsumeBool())
         {
-            return 0;
+            meta[cppreference::server::meta_protocol_version] =
+                provider.PickValueInArray({std::string{"2026-07-28"}, std::string{"2025-11-25"},
+                                           std::string{"2024-11-05"}, std::string{""}});
         }
-        request = nlohmann::json::object();
+        if (provider.ConsumeBool())
+        {
+            meta[cppreference::server::meta_client_info] = nlohmann::json::object();
+        }
+        if (provider.ConsumeBool())
+        {
+            meta[cppreference::server::meta_client_capabilities] = nlohmann::json::object();
+        }
+        params["_meta"] = std::move(meta);
     }
-
-    if (wrap_in_envelope)
+    if (provider.ConsumeBool())
     {
-        nlohmann::json envelope{
-            {"jsonrpc", "2.0"},
-            {"id", provider.ConsumeIntegralInRange<int>(0, 4)},
-            {"method", provider.PickValueInArray({
-                "", "initialize", "server/discover", "tools/list", "tools/call", "ping",
-                "notifications/initialized", "resources/list", "unknown/method"})},
-        };
-
-        nlohmann::json params = nlohmann::json::object();
-        if (provider.ConsumeBool())
-        {
-            nlohmann::json meta = nlohmann::json::object();
-            if (provider.ConsumeBool())
-            {
-                meta[cppreference::server::meta_protocol_version] =
-                    provider.PickValueInArray({std::string{"2026-07-28"}, std::string{"2025-11-25"},
-                                               std::string{"2024-11-05"}, std::string{""}});
-            }
-            if (provider.ConsumeBool())
-            {
-                meta[cppreference::server::meta_client_info] = nlohmann::json::object();
-            }
-            if (provider.ConsumeBool())
-            {
-                meta[cppreference::server::meta_client_capabilities] = nlohmann::json::object();
-            }
-            params["_meta"] = std::move(meta);
-        }
-        if (provider.ConsumeBool())
-        {
-            params["name"] = provider.PickValueInArray({
-                std::string{"cppreference-lookup"}, std::string{""}, std::string{"other"}});
-        }
-        if (provider.ConsumeBool())
-        {
-            params["arguments"] = nlohmann::json{{"query", provider.ConsumeRandomLengthString(32)}};
-        }
-        if (provider.ConsumeBool())
-        {
-            params["protocolVersion"] = provider.ConsumeRandomLengthString(16);
-        }
-        envelope["params"] = std::move(params);
-        request = std::move(envelope);
+        params["name"] = provider.PickValueInArray({
+            std::string{"cppreference-lookup"}, std::string{""}, std::string{"other"}});
+    }
+    if (provider.ConsumeBool())
+    {
+        params["arguments"] = nlohmann::json{{"query", provider.ConsumeRandomLengthString(32)}};
+    }
+    if (provider.ConsumeBool())
+    {
+        params["protocolVersion"] = provider.ConsumeRandomLengthString(16);
     }
 
     cppreference::server::RequestContext ctx;
@@ -99,6 +85,25 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, const std::size_
                                : std::string{};
     ctx.method = provider.ConsumeBool() ? provider.ConsumeRandomLengthString(24) : std::string{};
     ctx.name = provider.ConsumeBool() ? provider.ConsumeRandomLengthString(24) : std::string{};
+
+    // Raw bytes last: either the request itself or the parser input that a
+    // well-formed envelope wraps.
+    const std::string raw = provider.ConsumeRemainingBytesAsString();
+    nlohmann::json request = nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false);
+
+    if (wrap_in_envelope)
+    {
+        request = nlohmann::json{
+            {"jsonrpc", "2.0"},
+            {"id", id},
+            {"method", method},
+            {"params", std::move(params)}
+        };
+    }
+    else if (request.is_discarded())
+    {
+        return 0;
+    }
 
     const auto response = protocol.handle_request(request, ctx);
     if (response.has_value())

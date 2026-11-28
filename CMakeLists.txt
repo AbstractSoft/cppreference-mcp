@@ -122,7 +122,7 @@ set_target_properties(gumbo PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
 # gumbo 0.13.2 keeps enums in a void*-typed vector and casts them back out
 # (error.c:82, parser.c:750), which LLVM reports as
 # -Wvoid-pointer-to-enum-cast. The sources are upstream, so the diagnostic is
-# disabled for this target only; our own TUs keep the full warning set.
+# disabled for this target only; it does not leak into project targets.
 if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     target_compile_options(gumbo PRIVATE -Wno-void-pointer-to-enum-cast)
 endif()
@@ -145,6 +145,7 @@ add_executable(cppreference-mcp
         src/client/client.cpp
         src/server/server.cpp
         src/server/protocol.cpp
+        src/server/http_transport.cpp
         src/config/config.cpp
         src/db/sqlite_db.hpp
         src/db/sqlite_db.cpp
@@ -210,7 +211,7 @@ if(BUILD_TESTS)
 
     # gtest-all.cc trips -Wcharacter-conversion (char8_t to char32_t in
     # gtest-printers.h) on LLVM 20+. Scoped to the dependency target so the
-    # project's own warnings stay enabled.
+    # dependency's warnings do not mix with the project's own output.
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(gtest PRIVATE -Wno-character-conversion)
     endif()
@@ -219,16 +220,27 @@ if(BUILD_TESTS)
         tests/parser_tests.cpp
         tests/protocol_tests.cpp
         tests/config_tests.cpp
+        tests/http_policy_tests.cpp
+        tests/http_transport_tests.cpp
+        tests/cache_tests.cpp
         src/parser/html_to_md.cpp
         src/server/protocol.cpp
+        src/server/http_transport.cpp
         src/config/config.cpp
+        src/cache/cache.cpp
+        src/db/sqlite_db.cpp
     )
 
     target_link_libraries(cppreference-mcp-tests PRIVATE
         GTest::gtest_main
         nlohmann_json::nlohmann_json
+        httplib::httplib
         html_md
+        ${SQLITE3_LIBRARIES}
     )
+    if(NOT SQLITE3_LIBRARIES)
+        target_link_libraries(cppreference-mcp-tests PRIVATE sqlite3)
+    endif()
 
     target_include_directories(cppreference-mcp-tests PRIVATE
         ${CMAKE_SOURCE_DIR}/src

@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <csignal>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
 
+#include "http_policy.hpp"
+#include "http_transport.hpp"
 #include "parser/html_to_md.hpp"
 
 #include <memory>
@@ -16,23 +19,8 @@ namespace cppreference::server
 {
     namespace
     {
-        constexpr int http_status_accepted = 202;
-        constexpr int http_status_bad_request = 400;
-        constexpr int http_status_method_not_allowed = 405;
-        constexpr int http_status_not_acceptable = 406;
-        constexpr int http_status_internal_error = 500;
-
         // Largest JSON-RPC request body accepted over HTTP (1 MiB).
         constexpr size_t max_request_body_bytes = 1024 * 1024;
-
-        std::string json_to_string(const nlohmann::json& document)
-        {
-            try {
-                return document.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-            } catch (const std::exception& e) {
-                return std::string{"JSON serialization error: "} + e.what();
-            }
-        }
 
         // Map common queries to their cppreference page titles
         std::string query_to_title(const std::string& query)
@@ -221,11 +209,44 @@ namespace cppreference::server
         // server.http_port is validated to 1024..65535, so the HTTP transport
         // is always available.
         http_server_ = std::make_unique<httplib::Server>();
+        // httplib bounds Content-Length bodies itself; the pre-routing handler
+        // covers the framings it leaves unbounded (chunked, and bodies with no
+        // Content-Length) before any of the body is buffered.
         http_server_->set_payload_max_length(max_request_body_bytes);
+
+        http_server_->set_pre_routing_handler(
+            [](const httplib::Request& req, httplib::Response& res)
+            {
+                const auto verdict = http_policy::check_request(http_policy::RequestHeaders{
+                    .method = req.method,
+                    .accept = req.has_header("Accept") ? req.get_header_value("Accept") : std::string{},
+                    .content_type = req.has_header("Content-Type")
+                                        ? req.get_header_value("Content-Type")
+                                        : std::string{},
+                    .transfer_encoding = req.has_header("Transfer-Encoding")
+                                             ? req.get_header_value("Transfer-Encoding")
+                                             : std::string{},
+                    .has_content_length = req.has_header("Content-Length"),
+                    .content_length = req.has_header("Content-Length")
+                                          ? req.get_header_value_u64("Content-Length")
+                                          : 0,
+                    .max_body_bytes = max_request_body_bytes
+                });
+
+                if (!verdict)
+                {
+                    res.set_content(
+                        verdict.body().dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                        "application/json");
+                    res.status = verdict.status;
+                    return httplib::Server::HandlerResponse::Handled;
+                }
+                return httplib::Server::HandlerResponse::Unhandled;
+            });
 
         http_server_->Post("/", [this](const httplib::Request& req, httplib::Response& res)
         {
-            handle_http_request(req, res);
+            handle_http_request(protocol_, req, res);
         });
 
         g_http_server = http_server_.get();
@@ -268,89 +289,6 @@ namespace cppreference::server
         }
 
         g_http_server = nullptr;
-    }
-
-    void Server::handle_http_request(const httplib::Request& req, httplib::Response& res)
-    {
-        if (req.method != "POST")
-        {
-            res.set_content("Method Not Allowed", "text/plain");
-            res.status = http_status_method_not_allowed;
-            return;
-        }
-
-        // Streamable HTTP clients must accept both response encodings.
-        const std::string accept =
-            req.has_header("Accept") ? req.get_header_value("Accept") : std::string{};
-        if (accept.find("application/json") == std::string::npos ||
-            accept.find("text/event-stream") == std::string::npos)
-        {
-            res.set_content(
-                R"({"error":"not acceptable","detail":"POST requires Accept: application/json, text/event-stream"})",
-                "application/json");
-            res.status = http_status_not_acceptable;
-            return;
-        }
-
-        std::string content_type;
-        if (req.has_header("Content-Type"))
-        {
-            content_type = req.get_header_value("Content-Type");
-        }
-
-        if (content_type.find("application/json") == std::string::npos)
-        {
-            res.set_content("Content-Type must be application/json", "text/plain");
-            res.status = http_status_bad_request;
-            return;
-        }
-
-        nlohmann::json request;
-        try
-        {
-            request = nlohmann::json::parse(req.body);
-        }
-        catch (const nlohmann::json::parse_error& e)
-        {
-            nlohmann::json error{
-                {"jsonrpc", "2.0"},
-                {"id", nullptr},
-                {"error", {{"code", -32700}, {"message", e.what()}}}
-            };
-            res.set_content(json_to_string(error), "application/json");
-            res.status = http_status_bad_request;
-            return;
-        }
-        catch (const std::exception& e)
-        {
-            nlohmann::json error{
-                {"jsonrpc", "2.0"},
-                {"id", nullptr},
-                {"error", {{"code", -32603}, {"message", e.what()}}}
-            };
-            res.set_content(json_to_string(error), "application/json");
-            res.status = http_status_internal_error;
-            return;
-        }
-
-        RequestContext ctx;
-        ctx.http = true;
-        ctx.protocol_version = req.has_header("MCP-Protocol-Version")
-                                   ? req.get_header_value("MCP-Protocol-Version")
-                                   : std::string{};
-        ctx.method = req.has_header("Mcp-Method") ? req.get_header_value("Mcp-Method") : std::string{};
-        ctx.name = req.has_header("Mcp-Name") ? req.get_header_value("Mcp-Name") : std::string{};
-
-        auto response = protocol_.handle_request(request, ctx);
-        if (!response.has_value())
-        {
-            // Notifications are accepted without a body.
-            res.status = http_status_accepted;
-            return;
-        }
-
-        res.set_content(json_to_string(response->body), "application/json");
-        res.status = http_status_for(response->body, response->era);
     }
 
     nlohmann::json Server::handle_tools_call_sync(const nlohmann::json& params)

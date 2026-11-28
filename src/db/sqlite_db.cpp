@@ -147,19 +147,22 @@ namespace cppreference::db
 
         int result = sqlite3_step(stmt_get_);
 
-        sqlite3_reset(stmt_get_);
-        sqlite3_clear_bindings(stmt_get_);
-
+        // The column pointer is only valid until the statement is reset, so
+        // copy the value out before resetting.
+        std::optional<std::string> content;
         if (result == SQLITE_ROW)
         {
-            const char* content = reinterpret_cast<const char*>(sqlite3_column_text(stmt_get_, 0));
-            if (content != nullptr)
+            const char* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt_get_, 0));
+            if (text != nullptr)
             {
-                return std::string{content};
+                content = std::string{text};
             }
         }
 
-        return std::nullopt;
+        sqlite3_reset(stmt_get_);
+        sqlite3_clear_bindings(stmt_get_);
+
+        return content;
     }
 
     bool SqliteDb::put(std::string_view key, std::string_view value, int64_t ttl_seconds)
@@ -227,28 +230,32 @@ namespace cppreference::db
     {
         int result = sqlite3_step(stmt_size_);
 
-        sqlite3_reset(stmt_size_);
-
+        // Read before reset: sqlite3_reset invalidates column values.
+        std::size_t bytes = 0;
         if (result == SQLITE_ROW)
         {
-            return static_cast<std::size_t>(sqlite3_column_int64(stmt_size_, 0));
+            bytes = static_cast<std::size_t>(sqlite3_column_int64(stmt_size_, 0));
         }
 
-        return 0;
+        sqlite3_reset(stmt_size_);
+
+        return bytes;
     }
 
     std::size_t SqliteDb::row_count()
     {
         int result = sqlite3_step(stmt_row_count_);
 
-        sqlite3_reset(stmt_row_count_);
-
+        // Read before reset: sqlite3_reset invalidates column values.
+        std::size_t rows = 0;
         if (result == SQLITE_ROW)
         {
-            return static_cast<std::size_t>(sqlite3_column_int64(stmt_row_count_, 0));
+            rows = static_cast<std::size_t>(sqlite3_column_int64(stmt_row_count_, 0));
         }
 
-        return 0;
+        sqlite3_reset(stmt_row_count_);
+
+        return rows;
     }
 
     int64_t SqliteDb::now_seconds()

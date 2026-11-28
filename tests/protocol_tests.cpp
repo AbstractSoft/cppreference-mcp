@@ -44,7 +44,7 @@ namespace
         return RequestContext{true, mcp_protocol_version, method, name};
     }
 
-    RequestContext stdio_ctx()
+    RequestContext in_process_ctx()
     {
         return RequestContext{};
     }
@@ -79,7 +79,7 @@ protected:
 
 TEST_F(ProtocolTest, RejectsNonObjectRequest)
 {
-    auto response = protocol_.handle_request(nlohmann::json::array(), stdio_ctx());
+    auto response = protocol_.handle_request(nlohmann::json::array(), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32600);
@@ -91,7 +91,7 @@ TEST_F(ProtocolTest, RejectsWrongJsonRpcVersion)
     auto request = make_request("tools/list", {{"_meta", make_meta()}});
     request["jsonrpc"] = "1.0";
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32600);
@@ -105,7 +105,7 @@ TEST_F(ProtocolTest, RejectsMissingMethod)
         {"params", {{"_meta", make_meta()}}}
     };
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32600);
@@ -120,7 +120,7 @@ TEST_F(ProtocolTest, RejectsNonObjectParams)
         {"params", nlohmann::json::array()}
     };
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -132,7 +132,7 @@ TEST_F(ProtocolTest, RequestWithoutParamsMetaIsServedAsLegacyEra)
     // It must be served, not rejected with -32602.
     auto request = make_request("tools/list", nlohmann::json::object());
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Legacy);
@@ -146,7 +146,7 @@ TEST_F(ProtocolTest, RejectsNonStringProtocolVersion)
     meta[meta_protocol_version] = 42;
 
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", meta}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", meta}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -157,7 +157,7 @@ TEST_F(ProtocolTest, RejectsUnsupportedProtocolVersion)
     auto meta = make_meta("2025-11-25");
 
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", meta}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", meta}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], error_unsupported_protocol_version);
@@ -171,7 +171,7 @@ TEST_F(ProtocolTest, RejectsMissingClientInfo)
     meta.erase(meta_client_info);
 
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", meta}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", meta}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -183,7 +183,7 @@ TEST_F(ProtocolTest, RejectsMissingClientCapabilities)
     meta.erase(meta_client_capabilities);
 
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", meta}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", meta}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -256,7 +256,7 @@ TEST_F(ProtocolTest, RejectsMcpNameHeaderMismatch)
 TEST_F(ProtocolTest, InitializeIsMethodNotFound)
 {
     auto response = protocol_.handle_request(
-        make_request("initialize", {{"_meta", make_meta()}}), stdio_ctx());
+        make_request("initialize", {{"_meta", make_meta()}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32601);
@@ -265,7 +265,7 @@ TEST_F(ProtocolTest, InitializeIsMethodNotFound)
 TEST_F(ProtocolTest, DiscoverReturnsRequiredFields)
 {
     auto response = protocol_.handle_request(
-        make_request("server/discover", {{"_meta", make_meta()}}), stdio_ctx());
+        make_request("server/discover", {{"_meta", make_meta()}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     const auto& result = response->body["result"];
@@ -283,7 +283,7 @@ TEST_F(ProtocolTest, DiscoverReturnsRequiredFields)
 TEST_F(ProtocolTest, ToolsListReturnsRequiredFields)
 {
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", make_meta()}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", make_meta()}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     const auto& result = response->body["result"];
@@ -300,7 +300,7 @@ TEST_F(ProtocolTest, ToolsListReturnsRequiredFields)
 TEST_F(ProtocolTest, UnknownMethodReturnsMethodNotFound)
 {
     auto response = protocol_.handle_request(
-        make_request("resources/list", {{"_meta", make_meta()}}), stdio_ctx());
+        make_request("resources/list", {{"_meta", make_meta()}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32601);
@@ -313,7 +313,7 @@ TEST_F(ProtocolTest, NotificationsGetNoResponse)
         {"method", "notifications/initialized"}
     };
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     EXPECT_FALSE(response.has_value());
 }
@@ -325,7 +325,7 @@ TEST_F(ProtocolTest, ToolsCallRequiresName)
     nlohmann::json params{{"_meta", make_meta()}};
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -340,7 +340,7 @@ TEST_F(ProtocolTest, ToolsCallRejectsUnknownTool)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -355,7 +355,7 @@ TEST_F(ProtocolTest, ToolsCallRejectsNonObjectArguments)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -370,7 +370,7 @@ TEST_F(ProtocolTest, ToolsCallRequiresQuery)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -385,7 +385,7 @@ TEST_F(ProtocolTest, ToolsCallRejectsNonStringQuery)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -400,7 +400,7 @@ TEST_F(ProtocolTest, ToolsCallRejectsEmptyQuery)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -425,7 +425,7 @@ TEST_F(ProtocolTest, ToolHandlerExceptionBecomesInternalError)
     }};
 
     auto response = failing.handle_request(
-        make_request("tools/call", make_tools_call_params()), stdio_ctx());
+        make_request("tools/call", make_tools_call_params()), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32603);
@@ -474,7 +474,7 @@ TEST_F(ProtocolTest, RejectsMissingJsonRpcField)
     nlohmann::json request{{"id", 1}, {"method", "tools/list"},
                            {"params", {{"_meta", make_meta()}}}};
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32600);
@@ -485,7 +485,7 @@ TEST_F(ProtocolTest, RejectsNonStringJsonRpcField)
     nlohmann::json request{{"jsonrpc", 2}, {"id", 1}, {"method", "tools/list"},
                            {"params", {{"_meta", make_meta()}}}};
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32600);
@@ -496,7 +496,7 @@ TEST_F(ProtocolTest, RejectsNonStringMethod)
     nlohmann::json request{{"jsonrpc", "2.0"}, {"id", 1}, {"method", 42},
                            {"params", {{"_meta", make_meta()}}}};
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32600);
@@ -505,7 +505,7 @@ TEST_F(ProtocolTest, RejectsNonStringMethod)
 TEST_F(ProtocolTest, RejectsEmptyMethod)
 {
     auto response = protocol_.handle_request(
-        make_request("", {{"_meta", make_meta()}}), stdio_ctx());
+        make_request("", {{"_meta", make_meta()}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32600);
@@ -515,7 +515,7 @@ TEST_F(ProtocolTest, NonObjectMetaIsServedAsLegacyEra)
 {
     auto response = protocol_.handle_request(
         make_request("tools/list", {{"_meta", nlohmann::json::array()}}),
-        stdio_ctx());
+        in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Legacy);
@@ -533,7 +533,7 @@ TEST_F(ProtocolTest, MetaWithoutProtocolVersionIsServedAsLegacyEra)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Legacy);
@@ -547,7 +547,7 @@ TEST_F(ProtocolTest, RejectsNonObjectClientInfo)
     meta[meta_client_info] = "gtest";
 
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", meta}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", meta}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -559,7 +559,7 @@ TEST_F(ProtocolTest, RejectsNonObjectClientCapabilities)
     meta[meta_client_capabilities] = nlohmann::json::array();
 
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", meta}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", meta}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -574,7 +574,7 @@ TEST_F(ProtocolTest, ToolsCallRejectsNonStringName)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -585,7 +585,7 @@ TEST_F(ProtocolTest, ToolsCallWithoutArgumentsRejectsMissingQuery)
     nlohmann::json params{{"name", "cppreference-lookup"}, {"_meta", make_meta()}};
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["error"]["code"], -32602);
@@ -595,7 +595,7 @@ TEST_F(ProtocolTest, ErrorResponsePreservesId)
 {
     auto response = protocol_.handle_request(
         make_request("resources/list", {{"_meta", make_meta()}}, "abc"),
-        stdio_ctx());
+        in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["id"], "abc");
@@ -616,7 +616,7 @@ TEST_F(ProtocolTest, NotificationsWithInvalidParamsGetNoResponse)
         {"params", nlohmann::json::array()}
     };
 
-    auto response = protocol_.handle_request(request, stdio_ctx());
+    auto response = protocol_.handle_request(request, in_process_ctx());
 
     EXPECT_FALSE(response.has_value());
 }
@@ -633,7 +633,7 @@ TEST_F(ProtocolTest, LegacyInitializeEchoesEachSupportedRevision)
                 {"capabilities", nlohmann::json::object()},
                 {"clientInfo", {{"name", "opencode"}, {"version", "1"}}}
             }),
-            stdio_ctx());
+            in_process_ctx());
 
         ASSERT_TRUE(response.has_value());
         EXPECT_EQ(response->era, Era::Legacy) << version;
@@ -649,7 +649,7 @@ TEST_F(ProtocolTest, LegacyInitializeAnswersLatestWhenRevisionUnsupported)
             {"capabilities", nlohmann::json::object()},
             {"clientInfo", {{"name", "old-client"}, {"version", "1"}}}
         }),
-        stdio_ctx());
+        in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->body["result"]["protocolVersion"], "2025-11-25");
@@ -659,7 +659,7 @@ TEST_F(ProtocolTest, LegacyInitializeRequiresProtocolVersion)
 {
     auto response = protocol_.handle_request(
         make_request("initialize", {{"capabilities", nlohmann::json::object()}}),
-        stdio_ctx());
+        in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Legacy);
@@ -670,7 +670,7 @@ TEST_F(ProtocolTest, LegacyInitializeResultShape)
 {
     auto response = protocol_.handle_request(
         make_request("initialize", {{"protocolVersion", "2025-06-18"}}),
-        stdio_ctx());
+        in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     const auto& result = response->body["result"];
@@ -687,7 +687,7 @@ TEST_F(ProtocolTest, LegacyInitializeResultShape)
 TEST_F(ProtocolTest, LegacyToolsListOmitsModernFields)
 {
     auto response = protocol_.handle_request(
-        make_request("tools/list", nlohmann::json::object()), stdio_ctx());
+        make_request("tools/list", nlohmann::json::object()), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     const auto& result = response->body["result"];
@@ -707,7 +707,7 @@ TEST_F(ProtocolTest, LegacyToolsCallStripsModernFields)
     };
 
     auto response = protocol_.handle_request(
-        make_request("tools/call", params), stdio_ctx());
+        make_request("tools/call", params), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Legacy);
@@ -721,12 +721,12 @@ TEST_F(ProtocolTest, LegacyToolsCallStillValidatesArguments)
 {
     auto unknown_tool = protocol_.handle_request(
         make_request("tools/call", {{"name", "nope"}, {"arguments", {{"query", "x"}}}}),
-        stdio_ctx());
+        in_process_ctx());
     ASSERT_TRUE(unknown_tool.has_value());
     EXPECT_EQ(unknown_tool->body["error"]["code"], -32602);
 
     auto no_query = protocol_.handle_request(
-        make_request("tools/call", {{"name", "cppreference-lookup"}}), stdio_ctx());
+        make_request("tools/call", {{"name", "cppreference-lookup"}}), in_process_ctx());
     ASSERT_TRUE(no_query.has_value());
     EXPECT_EQ(no_query->body["error"]["code"], -32602);
 }
@@ -737,7 +737,7 @@ TEST_F(ProtocolTest, LegacyUnknownMethodIsMethodNotFound)
     for (const auto* method : {"server/discover", "resources/list", "prompts/list"})
     {
         auto response = protocol_.handle_request(
-            make_request(method, nlohmann::json::object()), stdio_ctx());
+            make_request(method, nlohmann::json::object()), in_process_ctx());
 
         ASSERT_TRUE(response.has_value());
         EXPECT_EQ(response->era, Era::Legacy) << method;
@@ -748,7 +748,7 @@ TEST_F(ProtocolTest, LegacyUnknownMethodIsMethodNotFound)
 TEST_F(ProtocolTest, LegacyPingReturnsEmptyResult)
 {
     auto response = protocol_.handle_request(
-        make_request("ping", nlohmann::json::object()), stdio_ctx());
+        make_request("ping", nlohmann::json::object()), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Legacy);
@@ -775,7 +775,7 @@ TEST_F(ProtocolTest, LegacyInitializeIsNotRejectedAsUnknownMethod)
     // Regression: a modern-shaped request is required for -32601 on initialize;
     // the handshake form must negotiate instead.
     auto response = protocol_.handle_request(
-        make_request("initialize", {{"protocolVersion", "2025-11-25"}}), stdio_ctx());
+        make_request("initialize", {{"protocolVersion", "2025-11-25"}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_FALSE(response->body.contains("error"));
@@ -784,7 +784,7 @@ TEST_F(ProtocolTest, LegacyInitializeIsNotRejectedAsUnknownMethod)
 TEST_F(ProtocolTest, UnsupportedModernRevisionListsLegacyFallbacks)
 {
     auto response = protocol_.handle_request(
-        make_request("tools/list", {{"_meta", make_meta("1900-01-01")}}), stdio_ctx());
+        make_request("tools/list", {{"_meta", make_meta("1900-01-01")}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Modern);
@@ -893,7 +893,7 @@ TEST_F(ProtocolTest, LegacyHandshakeSequenceSucceedsEndToEnd)
 TEST_F(ProtocolTest, ModernPingReturnsEmptyResult)
 {
     auto response = protocol_.handle_request(
-        make_request("ping", {{"_meta", make_meta()}}), stdio_ctx());
+        make_request("ping", {{"_meta", make_meta()}}), in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Modern);
@@ -911,7 +911,7 @@ TEST_F(ProtocolTest, LegacyToolHandlerExceptionBecomesInternalError)
             {"name", "cppreference-lookup"},
             {"arguments", {{"query", "std::vector"}}}
         }),
-        stdio_ctx());
+        in_process_ctx());
 
     ASSERT_TRUE(response.has_value());
     EXPECT_EQ(response->era, Era::Legacy);

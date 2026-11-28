@@ -1,4 +1,7 @@
 #include "config.hpp"
+
+#include "configuration.hpp"
+
 #include <stdexcept>
 #include <string>
 

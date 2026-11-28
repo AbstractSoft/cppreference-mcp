@@ -1,5 +1,6 @@
 #include "client.hpp"
 #include <algorithm>
+#include <cctype>
 #include <iomanip>
 #include <nlohmann/json.hpp>
 #include <sstream>

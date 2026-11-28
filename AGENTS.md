@@ -20,7 +20,9 @@ ctest --test-dir cmake-build-debug --output-on-failure
 ```
 
 Suites: `ParserTest` (markdown conversion), `ProtocolTest` + `EraTest` +
-`HttpStatus` (MCP protocol), `ConfigTest`/`ConfigTypes` (validation).
+`HttpStatus` (MCP protocol), `HttpPolicy`/`HttpTransport` (transport
+admission and status wiring), `Cache`/`SqliteDb` (storage round-trips),
+`ConfigTest`/`ConfigTypes` (validation).
 
 Fuzz target for the request boundary (`tests/fuzz_protocol.cpp`):
 
@@ -29,7 +31,7 @@ cmake -S . -B cmake-build-fuzz -G Ninja -DBUILD_FUZZ_TARGETS=ON \
     -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
     -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++
 cmake --build cmake-build-fuzz --target cppreference-mcp-fuzz-protocol
-./out/Debug/cppreference-mcp-fuzz-protocol -max_total_time=90 <corpus-dir>
+./out/Debug/cppreference-mcp-fuzz-protocol -max_total_time=90 tests/fuzz_corpus
 ```
 
 AppleClang has the `fuzzer/FuzzedDataProvider.h` header but not the
@@ -108,7 +110,24 @@ Modern era (stateless):
   and mirrors body fields into `MCP-Protocol-Version`, `Mcp-Method`, and
   `Mcp-Name` (for `tools/call`). Mismatches return `-32020`.
 - Unsupported revisions return `-32022`, whose `data.supported` lists the
-  modern and legacy revisions so a client can fall back.
+  modern and legacy revisions so a client can fall back. Version support is
+  checked before header mirroring, so an old revision reaches `-32022` even
+  when the mirrored headers are absent.
+- `server/discover` itself advertises only `2026-07-28` in
+  `supportedVersions`; a modern client learns about the legacy revisions
+  from the `-32022` payload, not from discover.
+
+Transport admission (`src/server/http_policy.hpp`, run in the server's
+pre-routing handler before any body is buffered):
+
+- `POST` only, otherwise 405. `Accept` must list `application/json` and
+  `text/event-stream`, or `*/*`, otherwise 406. `Content-Type` must be
+  `application/json`, otherwise 400.
+- `Content-Length` is required. Chunked and length-less bodies are rejected
+  with 411 because cpp-httplib bounds only Content-Length bodies; over 1 MiB
+  returns 413.
+- Every transport rejection is a JSON-RPC error object (`-32600`), never a
+  bare text body.
 
 Legacy era (initialize handshake — what OpenCode sends unless its
 `protocol` is set to `auto` or `2026-07-28`):
@@ -137,8 +156,9 @@ stay 400 in both eras.
   output from concurrent thread pool workers.
 - **Thread pool**: Worker threads process `handle_tools_call_sync` tasks
   with a configurable timeout (5× client timeout).
-- **SQLite**: Opened with `SQLITE_OPEN_NOMUTEX` — all access must be
-  synchronized by the caller (enforced via the `Cache` mutex).
+- **SQLite**: Opened with `SQLITE_OPEN_FULLMUTEX`; the `Cache` mutex still
+  serializes all access, so the mutex mode is a second line of defence
+  rather than the only one.
 - **html_md parser**: Thread-safe — concurrent `convert()` calls on the
   same `Converter` instance use per-call stack state (no mutable members).
 
@@ -273,6 +293,7 @@ copy next to the executable is used.
   `default_ttl_seconds` 1..86400, `max_size_mb` 1..1024,
   `timeout_seconds` 1..3600, `rate_limit_retry_delay_ms` 1..60000,
   `max_retries` 1..10, `thread_pool_size` 1..256, `http_port` 1024..65535.
+  The floor of 1 means retries cannot be disabled from configuration.
 - An upper bound is mandatory on every `size_t` field: nlohmann turns a
   negative JSON number into a huge unsigned value instead of rejecting it,
   so a lower-bound-only check would accept it.

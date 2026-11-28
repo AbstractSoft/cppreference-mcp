@@ -1,7 +1,6 @@
 #ifndef CPPREFERENCE_CONFIG_HPP
 #define CPPREFERENCE_CONFIG_HPP
 
-#include "configuration.hpp"
 #include "field_reflection.hpp"
 #include <string>
 #include <string_view>
@@ -19,10 +18,10 @@ namespace cppreference::config
         static constexpr auto fields()
         {
             return std::tuple{
-                Field{"enabled", &CacheConfig::enabled},
-                Field{"path", &CacheConfig::path},
-                Field{"default_ttl_seconds", &CacheConfig::default_ttl_seconds},
-                Field{"max_size_mb", &CacheConfig::max_size_mb}
+                Field{.name = "enabled", .ptr = &CacheConfig::enabled},
+                Field{.name = "path", .ptr = &CacheConfig::path},
+                Field{.name = "default_ttl_seconds", .ptr = &CacheConfig::default_ttl_seconds},
+                Field{.name = "max_size_mb", .ptr = &CacheConfig::max_size_mb}
             };
         }
     };
@@ -37,10 +36,10 @@ namespace cppreference::config
         static constexpr auto fields()
         {
             return std::tuple{
-                Field{"base_url", &ClientConfig::base_url},
-                Field{"timeout_seconds", &ClientConfig::timeout_seconds},
-                Field{"rate_limit_retry_delay_ms", &ClientConfig::rate_limit_retry_delay_ms},
-                Field{"max_retries", &ClientConfig::max_retries}
+                Field{.name = "base_url", .ptr = &ClientConfig::base_url},
+                Field{.name = "timeout_seconds", .ptr = &ClientConfig::timeout_seconds},
+                Field{.name = "rate_limit_retry_delay_ms", .ptr = &ClientConfig::rate_limit_retry_delay_ms},
+                Field{.name = "max_retries", .ptr = &ClientConfig::max_retries}
             };
         }
     };
@@ -52,7 +51,7 @@ namespace cppreference::config
         static constexpr auto fields()
         {
             return std::tuple{
-                Field{"dump_files", &ContentConfig::dump_files}
+                Field{.name = "dump_files", .ptr = &ContentConfig::dump_files}
             };
         }
     };
@@ -60,13 +59,13 @@ namespace cppreference::config
     struct ServerConfig : Reflectable<ServerConfig>
     {
         size_t thread_pool_size = 10;
-        unsigned int http_port = 0;
+        unsigned int http_port = 8082;
 
         static constexpr auto fields()
         {
             return std::tuple{
-                Field{"thread_pool_size", &ServerConfig::thread_pool_size},
-                Field{"http_port", &ServerConfig::http_port}
+                Field{.name = "thread_pool_size", .ptr = &ServerConfig::thread_pool_size},
+                Field{.name = "http_port", .ptr = &ServerConfig::http_port}
             };
         }
     };
@@ -81,10 +80,10 @@ namespace cppreference::config
         static constexpr auto fields()
         {
             return std::tuple{
-                Field{"cache", &ApplicationConfig::cache},
-                Field{"client", &ApplicationConfig::client},
-                Field{"content", &ApplicationConfig::content},
-                Field{"server", &ApplicationConfig::server}
+                Field{.name = "cache", .ptr = &ApplicationConfig::cache},
+                Field{.name = "client", .ptr = &ApplicationConfig::client},
+                Field{.name = "content", .ptr = &ApplicationConfig::content},
+                Field{.name = "server", .ptr = &ApplicationConfig::server}
             };
         }
     };

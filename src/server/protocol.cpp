@@ -243,21 +243,9 @@ namespace cppreference::server
 
         const std::string body_version = meta[meta_protocol_version].get<std::string>();
 
-        if (ctx.http)
-        {
-            if (ctx.protocol_version.empty())
-            {
-                return wrap(error_response(request_id, error_header_mismatch,
-                                           "Header mismatch: MCP-Protocol-Version header is required"));
-            }
-            if (ctx.protocol_version != body_version)
-            {
-                return wrap(error_response(
-                    request_id, error_header_mismatch,
-                    "Header mismatch: MCP-Protocol-Version header does not match params._meta"));
-            }
-        }
-
+        // Version negotiation runs before header mirroring: a client that asks
+        // for a revision we do not speak must receive -32022 with the
+        // supported list, not a complaint about a missing header.
         if (body_version != mcp_protocol_version)
         {
             return wrap(error_response(
@@ -285,6 +273,33 @@ namespace cppreference::server
                             meta_client_capabilities)));
         }
 
+        // initialize with modern _meta is a client-side era confusion, not a
+        // transport error, so answer -32601 before checking the mirrored
+        // headers. Otherwise the client sees a misleading -32020.
+        if (method == "initialize")
+        {
+            return wrap(error_response(
+                request_id, -32601,
+                "Method not found. This server implements the 2026-07-28 stateless protocol "
+                "alongside legacy handshakes; send server/discover instead of initialize with "
+                "modern _meta."));
+        }
+
+        if (ctx.http)
+        {
+            if (ctx.protocol_version.empty())
+            {
+                return wrap(error_response(request_id, error_header_mismatch,
+                                           "Header mismatch: MCP-Protocol-Version header is required"));
+            }
+            if (ctx.protocol_version != body_version)
+            {
+                return wrap(error_response(
+                    request_id, error_header_mismatch,
+                    "Header mismatch: MCP-Protocol-Version header does not match params._meta"));
+            }
+        }
+
         if (ctx.http)
         {
             if (ctx.method.empty() || ctx.method != method)
@@ -307,15 +322,6 @@ namespace cppreference::server
                         "Header mismatch: Mcp-Name header is required and must match params.name"));
                 }
             }
-        }
-
-        if (method == "initialize")
-        {
-            return wrap(error_response(
-                request_id, -32601,
-                "Method not found. This server implements the 2026-07-28 stateless protocol "
-                "alongside legacy handshakes; send server/discover instead of initialize with "
-                "modern _meta."));
         }
 
         if (method == "server/discover")

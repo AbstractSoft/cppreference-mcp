@@ -44,3 +44,8 @@ sessions/
 *.log
 *.html
 *.md
+# fuzzer-generated corpus units (the seeds below are checked in)
+tests/fuzz_corpus/*
+!tests/fuzz_corpus/legacy_initialize.json
+!tests/fuzz_corpus/legacy_tools_call.json
+!tests/fuzz_corpus/modern_tools_list.json
