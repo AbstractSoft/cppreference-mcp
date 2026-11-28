@@ -56,17 +56,24 @@ int main()
 
     try
     {
-        if (std::filesystem::exists(config_path))
+        // A missing config.json is not a failure: every section and key has a
+        // default, so the server starts from those — the same values an empty
+        // document yields — and logs the port it bound. A file that exists but
+        // cannot be read stays fatal, because the operator meant to configure
+        // this process and something about it is wrong.
+        const cppreference::config::Config cfg = [&]()
         {
-            cppreference::config::Config cfg{config_path};
-            cppreference::server::Server server{cfg};
-            server.run();
-        }
-        else
-        {
-            std::cerr << "Warning: config.json not found, using defaults" << '\n';
-            return 1;
-        }
+            if (std::filesystem::exists(config_path))
+            {
+                return cppreference::config::Config{config_path};
+            }
+
+            std::cerr << "Warning: no config.json found, starting with defaults\n";
+            return cppreference::config::Config{cppreference::config::DefaultsOnly{}};
+        }();
+
+        cppreference::server::Server server{cfg};
+        server.run();
     }
     catch (const std::exception& e)
     {

@@ -115,7 +115,21 @@ namespace cppreference::config
     {
         configuration::Configuration cfg{std::string{config_path}};
         apply_defaults(cfg);
+        load_and_validate(cfg);
+    }
 
+    Config::Config(const DefaultsOnly)
+    {
+        // Default-constructed: an empty document, which apply_defaults() fills
+        // completely. Nothing is read from disk, so a missing file cannot fail
+        // here the way a named path can.
+        configuration::Configuration cfg;
+        apply_defaults(cfg);
+        load_and_validate(cfg);
+    }
+
+    void Config::load_and_validate(const configuration::Configuration& cfg)
+    {
         app_config_.cache = cfg.get<CacheConfig>("cache");
         app_config_.client = cfg.get<ClientConfig>("client");
         app_config_.content = cfg.get<ContentConfig>("content");

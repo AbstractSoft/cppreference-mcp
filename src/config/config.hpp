@@ -6,12 +6,17 @@
 #include <string_view>
 #include <tuple>
 
+namespace configuration
+{
+    class Configuration;
+} // namespace configuration
+
 namespace cppreference::config
 {
     // These structs carry no default values. Every default lives in config.cpp
-    // next to the validation bounds it has to agree with, and Config::Config
-    // writes each one into the document before the reflectable read, so a field
-    // is always assigned and never left to stand in for a default.
+    // next to the validation bounds it has to agree with, and Config writes each
+    // one into the document before the reflectable read, so a field is always
+    // assigned and never left to stand in for a default.
     struct CacheConfig : Reflectable<CacheConfig>
     {
         bool enabled;
@@ -92,10 +97,24 @@ namespace cppreference::config
         }
     };
 
+    // Selects the construction that reads no file at all. A server started
+    // without a config.json gets every default, which is exactly what an empty
+    // document produces, so the two paths cannot drift apart.
+    struct DefaultsOnly
+    {
+    };
+
     class Config
     {
     public:
+        // Throws if the file is missing or unparseable: a path that was named
+        // explicitly is a promise about that file, not a hint.
         explicit Config(std::string_view config_path);
+
+        // No file. Every section and key falls back to its default in
+        // config.cpp; the defaults are validated like any file value.
+        explicit Config(DefaultsOnly);
+
         ~Config() = default;
         Config(const Config&) = default;
         Config& operator=(const Config&) = default;
@@ -108,6 +127,10 @@ namespace cppreference::config
         [[nodiscard]] const ServerConfig& get_server_config() const { return app_config_.server; }
 
     private:
+        // Shared by both ctors once a document exists: seeds the defaults into
+        // it, reads the sections, then validates every value the read produced.
+        void load_and_validate(const configuration::Configuration& cfg);
+
         ApplicationConfig app_config_;
     };
 } // namespace cppreference::config

@@ -284,7 +284,13 @@ single key inside them. Everything that is present is validated at
 startup.
 
 A `config.json` in the working directory takes precedence; otherwise the
-copy next to the executable is used.
+copy next to the executable is used. If neither exists, `main` builds the
+configuration through `Config(DefaultsOnly)` and warns on stderr: every
+section and key comes from the defaults, which is exactly what an empty
+document yields, and the server starts. A file that exists but does not
+parse is still fatal — the operator meant to configure the process. A path
+handed to `Config` explicitly must exist too; only the *searched* default
+location falls back.
 
 ```json
 {

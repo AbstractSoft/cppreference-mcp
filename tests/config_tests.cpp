@@ -342,3 +342,59 @@ TEST(ConfigTest, NonObjectSectionIsRejected)
 {
     expect_rejects(R"({ "cache": 5 })", "cache");
 }
+
+// ── Starting with no config file at all ──────────────────────────────────────
+namespace
+{
+    using cppreference::config::DefaultsOnly;
+
+    // Every accessor, compared field by field. A new config field has to join
+    // this list, which is the point: the no-file path and the empty-document
+    // path must agree on all of it, not on whichever fields a test happens to
+    // mention.
+    void expect_same_config(const Config& left, const Config& right)
+    {
+        EXPECT_EQ(left.get_cache_config().enabled, right.get_cache_config().enabled);
+        EXPECT_EQ(left.get_cache_config().path, right.get_cache_config().path);
+        EXPECT_EQ(left.get_cache_config().default_ttl_seconds,
+                  right.get_cache_config().default_ttl_seconds);
+        EXPECT_EQ(left.get_cache_config().max_size_mb, right.get_cache_config().max_size_mb);
+
+        EXPECT_EQ(left.get_client_config().base_url, right.get_client_config().base_url);
+        EXPECT_EQ(left.get_client_config().timeout_seconds, right.get_client_config().timeout_seconds);
+        EXPECT_EQ(left.get_client_config().rate_limit_retry_delay_ms,
+                  right.get_client_config().rate_limit_retry_delay_ms);
+        EXPECT_EQ(left.get_client_config().max_retries, right.get_client_config().max_retries);
+
+        EXPECT_EQ(left.get_content_config().dump_files, right.get_content_config().dump_files);
+
+        EXPECT_EQ(left.get_server_config().thread_pool_size,
+                  right.get_server_config().thread_pool_size);
+        EXPECT_EQ(left.get_server_config().http_port, right.get_server_config().http_port);
+    }
+} // namespace
+
+TEST(ConfigTest, NoFileGivesExactlyWhatAnEmptyDocumentGives)
+{
+    const Config from_empty_document{TempConfig{"{}"}.path()};
+    const Config without_file{DefaultsOnly{}};
+
+    expect_same_config(without_file, from_empty_document);
+    expect_same_config(without_file, Config{DefaultsOnly{}});
+}
+
+TEST(ConfigTest, DefaultsOnlyIsAValidConfiguration)
+{
+    // The defaults are validated like any file value, so the no-file path cannot
+    // smuggle through a section that main would later reject.
+    EXPECT_NO_THROW(Config{DefaultsOnly{}});
+}
+
+TEST(ConfigTest, NamedConfigFileMustExist)
+{
+    // Only the absence of the *searched* path falls back to defaults. A path
+    // handed over explicitly is a promise, and a typo in it has to fail loudly
+    // rather than start an unconfigured server.
+    const auto absent = temp_config_path();
+    EXPECT_THROW(Config{absent.string()}, std::runtime_error);
+}
