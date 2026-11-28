@@ -381,16 +381,33 @@ Two rules keep the SQLite layer honest, both of them learned the hard way:
 ## Signals
 
 `Server::run()` installs `shutdown_handler` for SIGINT and SIGTERM. The handler
-reads `g_http_server`, an `std::atomic<httplib::Server*>` — a plain pointer
-would be a data race against the thread that publishes it.
+claims the pointer with `g_http_server.exchange(nullptr)`, so exactly one signal
+can ever reach `stop()`; the global is `std::atomic<httplib::Server*>` because a
+plain pointer would be a data race against the thread that publishes it.
 
-Known, accepted, and deliberate: `httplib::Server::stop()` takes a mutex, and a
-mutex is not async-signal-safe (C++ Core Guidelines CP.201). A signal arriving
-while that same thread holds the mutex would deadlock the shutdown. The fix is
-to block the two signals and reap them with `sigwait()` on one dedicated
-thread, which removes the handler entirely; that changes `run()`'s
-blocking-listen structure, so it is queued rather than bundled into a
-drive-by.
+The handler is sound for the pinned cpp-httplib v0.16.0, which was checked
+against the fetched header rather than assumed. `Server::stop()` reads
+`is_running_` (`std::atomic<bool>`), exchanges `svr_sock_`
+(`std::atomic<socket_t>`, and `socket_t` is `int`, so both are always lock-free
+on this toolchain), then calls `shutdown(2)` and `close(2)`. **No mutex is taken
+anywhere on that path.** Those two syscalls are in the POSIX async-signal-safe
+table and lock-free atomic operations are permitted in a handler, so there is no
+deadlock hazard to engineer around. `sigwait()` on one dedicated thread stays
+the textbook shape (C++ Core Guidelines CP.201), but here it would be hardening,
+not a defect fix.
+
+Residual, Debug-only: `stop()` contains
+`assert(svr_sock_ != INVALID_SOCKET)`, whose failure path writes to stderr.
+Release builds define `NDEBUG` and compile it out, and the one-shot exchange
+above removes the second call that would be needed to reach it. Three
+double-signal trials against the Debug binary (SIGINT alone; SIGINT then
+SIGTERM; SIGINT twice) all exited 0 with no assertion.
+
+Correction, 2026-11-28: an earlier revision of this section — and the matching
+code comment — claimed `stop()` takes a mutex, so a signal could deadlock the
+shutdown, and listed `sigwait()` as the queued fix for that defect. Reading
+v0.16.0 showed the claim was false. The data race on `g_http_server` was real
+and is fixed; the async-signal-safety defect was not.
 
 ## Rate Limit Handling
 

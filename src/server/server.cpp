@@ -157,9 +157,11 @@ namespace cppreference::server
 
         void shutdown_handler(int)
         {
-            // Relaxed is enough: the pointer is the only synchronisation this
-            // handler needs, and no other memory depends on it.
-            if (auto* server = g_http_server.load(std::memory_order_relaxed))
+            // exchange, not load: exactly one signal can claim the pointer, so
+            // stop() runs once however many times the terminal or the supervisor
+            // insists. Relaxed is enough — the pointer is the only thing this
+            // handler synchronises, and no other memory depends on it.
+            if (auto* server = g_http_server.exchange(nullptr, std::memory_order_relaxed))
             {
                 server->stop();
             }
@@ -187,9 +189,12 @@ namespace cppreference::server
               {
                   auto future = pool_.submit([this, params]() -> nlohmann::json
                   {
-                      try {
+                      try
+                      {
                           return handle_tools_call_sync(params);
-                      } catch (const std::exception& e) {
+                      }
+                      catch (const std::exception& e)
+                      {
                           log_message(std::format("Exception in handle_tools_call_sync: {}", e.what()));
                           throw;
                       }
@@ -206,9 +211,11 @@ namespace cppreference::server
                   {
                       return nlohmann::json{
                           {"resultType", "complete"},
-                          {"content", nlohmann::json::array({
-                              nlohmann::json{{"type", "text"}, {"text", "Request timed out"}}
-                          })},
+                          {
+                              "content", nlohmann::json::array({
+                                  nlohmann::json{{"type", "text"}, {"text", "Request timed out"}}
+                              })
+                          },
                           {"isError", true},
                           {"_meta", Protocol::result_meta()}
                       };
@@ -291,19 +298,21 @@ namespace cppreference::server
         log_message(std::format("HTTP server starting on port {}", http_port));
         log_message(std::format("Cache initialized: {}", config_.get_cache_config().path));
 
-        // Deliberately the minimal handler: publish nothing, allocate nothing,
-        // take no lock of our own. The residual defect is known and accepted:
-        // httplib::Server::stop() takes a mutex internally, and a mutex is not
-        // async-signal-safe (C++ Core Guidelines CP.201). A signal that arrives
-        // while this same thread holds that mutex would deadlock the shutdown.
-        // The portable shape is to block SIGINT and SIGTERM and reap them with
-        // sigwait() on one dedicated thread, which removes the handler
-        // altogether; that is a change to run()'s blocking-listen structure and
-        // is left as the next step rather than done under a cosmetic pass.
+        // Deliberately minimal, and sound for the pinned cpp-httplib v0.16.0:
+        // Server::stop() reads is_running_ (std::atomic<bool>), exchanges
+        // svr_sock_ (std::atomic<socket_t>, where socket_t is int, so both are
+        // always lock-free), then calls shutdown(2) and close(2). No mutex is
+        // taken on that path, and those two syscalls are in the POSIX
+        // async-signal-safe table, so a handler may legitimately do this.
+        //
+        // The exchange, rather than a load, makes the shutdown one-shot: a second
+        // SIGINT or SIGTERM finds nothing and returns. That also keeps the
+        // Debug-only assert inside stop() out of reach, since it would need a
+        // second call while is_running_ is still set.
         std::signal(SIGINT, shutdown_handler);
         std::signal(SIGTERM, shutdown_handler);
 
-        if (!http_server_->listen("", http_port))
+        if (!http_server_->listen("", static_cast<int>(http_port)))
         {
             log_message("Failed to start HTTP server");
         }
@@ -320,9 +329,11 @@ namespace cppreference::server
         {
             return nlohmann::json{
                 {"resultType", "complete"},
-                {"content", nlohmann::json::array({
-                    nlohmann::json{{"type", "text"}, {"text", "Missing 'query' parameter"}}
-                })},
+                {
+                    "content", nlohmann::json::array({
+                        nlohmann::json{{"type", "text"}, {"text", "Missing 'query' parameter"}}
+                    })
+                },
                 {"isError", true},
                 {"_meta", Protocol::result_meta()}
             };
@@ -330,8 +341,7 @@ namespace cppreference::server
 
         // Strip template arguments for search (e.g., "std::shared_ptr<int>" → "std::shared_ptr")
         std::string search_query = query;
-        auto lt = search_query.find('<');
-        if (lt != std::string::npos)
+        if (auto lt = search_query.find('<'); lt != std::string::npos)
         {
             search_query = search_query.substr(0, lt);
         }
@@ -353,7 +363,7 @@ namespace cppreference::server
             if (retries > 0)
             {
                 log_message(std::format("Search failed for \"{}\" after {} retries, using fallback title: {}",
-                                    search_query, retries, title));
+                                        search_query, retries, title));
             }
             else
             {
@@ -386,12 +396,16 @@ namespace cppreference::server
 
             if (!html.empty())
             {
-                try {
+                try
+                {
                     content = cppreference::parser::convert_html_to_markdown(html);
-                    if (config_.get_cache_config().enabled) {
+                    if (config_.get_cache_config().enabled)
+                    {
                         cache_.put("page:" + title, content);
                     }
-                } catch (const std::exception& e) {
+                }
+                catch (const std::exception& e)
+                {
                     log_message(std::format("Parser error: {}", e.what()));
                     content = "Error parsing documentation: " + std::string(e.what());
                 }
@@ -405,11 +419,12 @@ namespace cppreference::server
 
         if (config_.get_content_config().dump_files && !html.empty())
         {
-            try {
+            try
+            {
                 std::filesystem::create_directories("files");
                 std::string safe_title = title;
-                std::replace(safe_title.begin(), safe_title.end(), '/', '_');
-                std::replace(safe_title.begin(), safe_title.end(), ' ', '_');
+                std::ranges::replace(safe_title, '/', '_');
+                std::ranges::replace(safe_title, ' ', '_');
 
                 std::string markdown_path = "files/" + safe_title + ".md";
                 std::string html_path = "files/" + safe_title + ".html";
@@ -418,7 +433,9 @@ namespace cppreference::server
                 std::ofstream(html_path) << html;
 
                 log_message(std::format("Dumped: {}, and {}", markdown_path, html_path));
-            } catch (const std::exception& e) {
+            }
+            catch (const std::exception& e)
+            {
                 log_message(std::format("File dump error: {}", e.what()));
             }
         }
@@ -426,9 +443,11 @@ namespace cppreference::server
         bool is_error = (content == "No documentation found.");
         return nlohmann::json{
             {"resultType", "complete"},
-            {"content", nlohmann::json::array({
-                nlohmann::json{{"type", "text"}, {"text", content}}
-            })},
+            {
+                "content", nlohmann::json::array({
+                    nlohmann::json{{"type", "text"}, {"text", content}}
+                })
+            },
             {"isError", is_error},
             {"_meta", Protocol::result_meta()}
         };

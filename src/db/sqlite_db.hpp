@@ -20,7 +20,7 @@ namespace cppreference::db
 
         [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
         [[nodiscard]] bool put(std::string_view key, std::string_view value, int64_t ttl_seconds) const;
-        [[nodiscard]] bool remove(const std::string_view key) const;
+        [[nodiscard]] bool remove(std::string_view key) const;
         [[nodiscard]] bool evict_expired() const;
         [[nodiscard]] bool evict_oldest(size_t count) const;
         [[nodiscard]] bool checkpoint() const;
