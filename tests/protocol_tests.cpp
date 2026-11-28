@@ -1,9 +1,9 @@
 #include "gtest/gtest.h"
 #include "server/protocol.hpp"
 
-#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstddef>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <vector>

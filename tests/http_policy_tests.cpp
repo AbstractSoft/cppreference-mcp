@@ -1,8 +1,8 @@
 #include "gtest/gtest.h"
 #include "server/http_policy.hpp"
 
-#include <nlohmann/json.hpp>
 #include <cstdint>
+#include <nlohmann/json.hpp>
 #include <string>
 
 using namespace cppreference::server::http_policy;

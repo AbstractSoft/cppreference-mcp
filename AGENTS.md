@@ -362,6 +362,36 @@ CREATE TABLE IF NOT EXISTS cache (
 - `content`: Parsed markdown
 - `expires_at`: Unix timestamp (seconds)
 
+### Handle lifecycle
+
+Two rules keep the SQLite layer honest, both of them learned the hard way:
+
+- **Read a column before `sqlite3_reset`.** The pointer `sqlite3_column_text`
+  returns is only valid until the statement is reset. Resetting first makes
+  every read return nothing: `get()` always missed and eviction never saw the
+  cache grow. `read_counter()` and the statement guard exist so no call has to
+  remember the order.
+- **A throw from `init()` releases what it opened.** A constructor that throws
+  never runs its destructor, and `sqlite3_open_v2` can hand back an allocated
+  handle even while reporting failure. Without the release, each failed
+  constructor leaked roughly 170 KB: 5 000 failures reached 850 MB of resident
+  memory, and LeakSanitizer counted 36.7 MB of indirect leakage in 300 objects.
+  With it, the loop is flat at 3 MB and the sanitizer is silent.
+
+## Signals
+
+`Server::run()` installs `shutdown_handler` for SIGINT and SIGTERM. The handler
+reads `g_http_server`, an `std::atomic<httplib::Server*>` — a plain pointer
+would be a data race against the thread that publishes it.
+
+Known, accepted, and deliberate: `httplib::Server::stop()` takes a mutex, and a
+mutex is not async-signal-safe (C++ Core Guidelines CP.201). A signal arriving
+while that same thread holds the mutex would deadlock the shutdown. The fix is
+to block the two signals and reap them with `sigwait()` on one dedicated
+thread, which removes the handler entirely; that changes `run()`'s
+blocking-listen structure, so it is queued rather than bundled into a
+drive-by.
+
 ## Rate Limit Handling
 
 - Detect HTTP 429/503 (and 522) from cppreference.com

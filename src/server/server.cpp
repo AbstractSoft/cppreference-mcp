@@ -1,6 +1,7 @@
 #include "server.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
@@ -149,13 +150,18 @@ namespace cppreference::server
             return "cpp/" + base;
         }
 
-        httplib::Server* g_http_server = nullptr;
+        // Written by the thread that enters listen() and read by the one that
+        // receives the signal, so it is atomic: a plain pointer would be a data
+        // race, and the handler must never observe a half-published value.
+        std::atomic<httplib::Server*> g_http_server{nullptr};
 
         void shutdown_handler(int)
         {
-            if (g_http_server)
+            // Relaxed is enough: the pointer is the only synchronisation this
+            // handler needs, and no other memory depends on it.
+            if (auto* server = g_http_server.load(std::memory_order_relaxed))
             {
-                g_http_server->stop();
+                server->stop();
             }
         }
     } // namespace
@@ -285,8 +291,17 @@ namespace cppreference::server
         log_message(std::format("HTTP server starting on port {}", http_port));
         log_message(std::format("Cache initialized: {}", config_.get_cache_config().path));
 
-        signal(SIGINT, shutdown_handler);
-        signal(SIGTERM, shutdown_handler);
+        // Deliberately the minimal handler: publish nothing, allocate nothing,
+        // take no lock of our own. The residual defect is known and accepted:
+        // httplib::Server::stop() takes a mutex internally, and a mutex is not
+        // async-signal-safe (C++ Core Guidelines CP.201). A signal that arrives
+        // while this same thread holds that mutex would deadlock the shutdown.
+        // The portable shape is to block SIGINT and SIGTERM and reap them with
+        // sigwait() on one dedicated thread, which removes the handler
+        // altogether; that is a change to run()'s blocking-listen structure and
+        // is left as the next step rather than done under a cosmetic pass.
+        std::signal(SIGINT, shutdown_handler);
+        std::signal(SIGTERM, shutdown_handler);
 
         if (!http_server_->listen("", http_port))
         {

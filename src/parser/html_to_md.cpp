@@ -1,5 +1,8 @@
 #include "html_to_md.hpp"
 #include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -48,7 +51,7 @@ namespace cppreference::parser
     {
         std::string result = str;
         std::transform(result.begin(), result.end(), result.begin(),
-                      [](unsigned char c) { return std::tolower(c); });
+                      [](unsigned char chr) { return std::tolower(chr); });
         return result;
     }
 
@@ -155,9 +158,9 @@ namespace cppreference::parser
 
         // Remove lines that contain only escaped LaTeX (\\(\\scriptsize ...\\))
         std::vector<std::string> cleaned_lines;
-        for (const auto& l : lines)
+        for (const auto& text_line : lines)
         {
-            std::string trimmed = trim_string(l);
+            std::string trimmed = trim_string(text_line);
             // Skip lines that are ONLY escaped LaTeX
             if (trimmed.find("\\\\(\\\\scriptsize") != std::string::npos &&
                 trimmed.find("\\\\)") != std::string::npos &&
@@ -172,31 +175,31 @@ namespace cppreference::parser
                 // Check if line is mostly LaTeX
                 size_t latex_count = 0;
                 size_t total_chars = 0;
-                for (char c : trimmed)
+                for (char chr : trimmed)
                 {
-                    if (c == '\\' || c == '(' || c == ')' || c == 's' || c == 'c' || c == 'r' ||
-                        c == 'i' || c == 'p' || c == 't' || c == 'z' || c == 'e' || c == ' ' ||
-                        c == 'O' || c == 'N' || c == '^' || c == '.' || c == 'l' || c == 'o' ||
-                        c == '-' || c == '2' || c == '1' || c == '3' || c == '4' || c == '5' ||
-                        c == '6' || c == '7' || c == '8' || c == '9' || c == '0' || c == 't')
+                    if (chr == '\\' || chr == '(' || chr == ')' || chr == 's' || chr == 'c' || chr == 'r' ||
+                        chr == 'i' || chr == 'p' || chr == 't' || chr == 'z' || chr == 'e' || chr == ' ' ||
+                        chr == 'O' || chr == 'N' || chr == '^' || chr == '.' || chr == 'l' || chr == 'o' ||
+                        chr == '-' || chr == '2' || chr == '1' || chr == '3' || chr == '4' || chr == '5' ||
+                        chr == '6' || chr == '7' || chr == '8' || chr == '9' || chr == '0' || chr == 't')
                     {
                         latex_count++;
                     }
-                    else if (c != ' ')
+                    else if (chr != ' ')
                     {
                         total_chars++;
                     }
                 }
                 if (latex_count > 0 && total_chars == 0) { continue; }
             }
-            cleaned_lines.push_back(l);
+            cleaned_lines.push_back(text_line);
         }
 
         // Now fix inline LaTeX patterns
         std::vector<std::string> final_lines;
-        for (const auto& l : cleaned_lines)
+        for (const auto& text_line : cleaned_lines)
         {
-            std::string line = l;
+            std::string line = text_line;
             // Remove \\(\\scriptsize ...\\) patterns but keep text immediately after \\)
             size_t pos = 0;
             while ((pos = line.find("\\\\(\\\\scriptsize", pos)) != std::string::npos)
@@ -258,7 +261,7 @@ namespace cppreference::parser
             }
             joined_lines.push_back(line);
         }
-        final_lines = joined_lines;
+        final_lines = std::move(joined_lines);
 
         // Rejoin
         std::string output;
@@ -277,9 +280,9 @@ namespace cppreference::parser
             "##### Navigation", "##### Tools", "##### Views",
             "##### Actions", "##### Variants", "##### Search"
         };
-        for (const auto* h : nav_headings)
+        for (const auto* nav_heading : nav_headings)
         {
-            if (line.starts_with(h)) { return true; }
+            if (line.starts_with(nav_heading)) { return true; }
         }
         return false;
     }
@@ -315,8 +318,8 @@ namespace cppreference::parser
         if (paren == std::string::npos) { return false; }
         std::string text = line.substr(bracket + 1, paren - bracket - 1);
         return text == "cppreference.com" ||
-               text.find("cpp/") == 0 ||
-               text.find("Cppreference:") == 0 ||
+               text.starts_with("cpp/") ||
+               text.starts_with("Cppreference:") ||
                text == "Containers library" || text == "Sequence";
     }
 
@@ -349,17 +352,17 @@ namespace cppreference::parser
 
     static bool is_section_heading(const std::string& line)
     {
-        if (line.size() >= 6 && line.substr(0, 4) == "### ") { return true; }
-        if (line.size() >= 7 && line.substr(0, 6) == "###### ") { return true; }
-        if (line.size() >= 7 && line.substr(0, 6) == "##### ") { return true; }
+        if (line.size() >= 6 && line.starts_with("### ")) { return true; }
+        if (line.size() >= 7 && line.starts_with("###### ")) { return true; }
+        if (line.size() >= 7 && line.starts_with("##### ")) { return true; }
         return false;
     }
 
     static std::string extract_heading_text(const std::string& line)
     {
-        if (line.size() >= 7 && line.substr(0, 6) == "###### ") { return line.substr(6); }
-        if (line.size() >= 7 && line.substr(0, 6) == "##### ") { return line.substr(6); }
-        if (line.size() >= 6 && line.substr(0, 4) == "### ") { return line.substr(4); }
+        if (line.size() >= 7 && line.starts_with("###### ")) { return line.substr(6); }
+        if (line.size() >= 7 && line.starts_with("##### ")) { return line.substr(6); }
+        if (line.size() >= 6 && line.starts_with("### ")) { return line.substr(4); }
         return line;
     }
 
@@ -377,18 +380,18 @@ namespace cppreference::parser
                 sec.is_noise = is_noise_section(sec.heading);
 
                 // Find end of this section (next heading or end of file)
-                size_t j = i + 1;
-                while (j < lines.size())
+                size_t next_line = i + 1;
+                while (next_line < lines.size())
                 {
-                    if (is_section_heading(lines[j]))
+                    if (is_section_heading(lines[next_line]))
                     {
                         break;
                     }
-                    j++;
+                    next_line++;
                 }
-                sec.end_line = j - 1;
+                sec.end_line = next_line - 1;
                 sections.push_back(sec);
-                i = j - 1;
+                i = next_line - 1;
             }
         }
 
@@ -446,11 +449,15 @@ namespace cppreference::parser
         if (sections.empty()) { return markdown; }
 
         // Find the last relevant section from the end (with actual content)
-        int last_relevant_idx = -1;
-        for (int i = static_cast<int>(sections.size()) - 1; i >= 0; i--)
+        // The scan runs backwards, so the first hit is the last relevant section.
+        // size_t throughout: the index walked back from the end, and the value
+        // recorded, are the same number.
+        std::optional<size_t> last_relevant;
+        for (size_t offset = 0; offset < sections.size(); ++offset)
         {
-            const auto& sec = sections[static_cast<size_t>(i)];
-            if (is_noise_section(sec.heading)) { continue; }
+            const size_t idx = sections.size() - 1 - offset;
+            const auto& sec = sections[idx];
+            if (sec.is_noise) { continue; }
 
             // Collect section lines to check for relevant content
             std::vector<std::string> sec_lines;
@@ -465,16 +472,18 @@ namespace cppreference::parser
 
             if (has_relevant_content(sec_lines))
             {
-                last_relevant_idx = i;
+                last_relevant = idx;
                 break;
             }
         }
 
         // If all sections are noise or empty, return original
-        if (last_relevant_idx < 0) { return markdown; }
+        if (!last_relevant.has_value()) { return markdown; }
+
+        const size_t last_relevant_idx = *last_relevant;
 
         // Find the end line of the last relevant section
-        size_t cutoff_line = sections[static_cast<size_t>(last_relevant_idx)].end_line;
+        size_t cutoff_line = sections[last_relevant_idx].end_line;
 
         // Collect lines: title + relevant sections up to cutoff
         std::string result;
@@ -483,10 +492,10 @@ namespace cppreference::parser
             result += title_line + "\n\n";
         }
 
-        for (size_t i = 0; i <= static_cast<size_t>(last_relevant_idx); i++)
+        for (size_t i = 0; i <= last_relevant_idx; i++)
         {
             const auto& sec = sections[i];
-            if (is_noise_section(sec.heading)) { continue; }
+            if (sec.is_noise) { continue; }
 
             // Only include lines up to the cutoff
             size_t end = std::min(sec.end_line, cutoff_line);
@@ -532,7 +541,7 @@ namespace cppreference::parser
         std::vector<size_t> section_indices;
         for (size_t i = 0; i < lines.size(); i++)
         {
-            if (lines[i].size() >= 6 && lines[i].substr(0, 4) == "### ")
+            if (lines[i].size() >= 6 && lines[i].starts_with("### "))
             {
                 section_indices.push_back(i);
             }
@@ -545,11 +554,11 @@ namespace cppreference::parser
 
         // Find the title from the first # heading
         std::string title = "cppreference page";
-        for (const auto& l : lines)
+        for (const auto& text_line : lines)
         {
-            if (l.size() >= 2 && l[0] == '#' && l[1] != '#')
+            if (text_line.size() >= 2 && text_line[0] == '#' && text_line[1] != '#')
             {
-                title = l.substr(2);
+                title = text_line.substr(2);
                 break;
             }
         }
@@ -600,19 +609,19 @@ namespace cppreference::parser
 
         // Remove whitespace-only lines (spaces/tabs/nb-spaces) but keep truly empty lines
         {
-            std::vector<std::string> lines;
+            std::vector<std::string> kept_lines;
             std::istringstream stream(markdown);
             std::string line;
             while (std::getline(stream, line))
             {
                 if (!line.empty() && trim_string(line).empty()) { continue; }
-                lines.push_back(line);
+                kept_lines.push_back(line);
             }
             markdown.clear();
-            for (size_t i = 0; i < lines.size(); i++)
+            for (size_t i = 0; i < kept_lines.size(); i++)
             {
-                markdown += lines[i];
-                if (i < lines.size() - 1) { markdown += "\n"; }
+                markdown += kept_lines[i];
+                if (i < kept_lines.size() - 1) { markdown += "\n"; }
             }
         }
 

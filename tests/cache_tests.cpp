@@ -3,6 +3,8 @@
 #include "cache/cache.hpp"
 #include "db/sqlite_db.hpp"
 
+#include <unistd.h>
+
 #include <atomic>
 #include <filesystem>
 #include <optional>
@@ -11,7 +13,6 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
-#include <unistd.h>
 
 using namespace cppreference;
 
