@@ -61,7 +61,7 @@ int main()
         // document yields — and logs the port it bound. A file that exists but
         // cannot be read stays fatal, because the operator meant to configure
         // this process and something about it is wrong.
-        const cppreference::config::Config cfg = [&]()
+        const cppreference::config::Config cfg = [&]
         {
             if (std::filesystem::exists(config_path))
             {
@@ -69,6 +69,7 @@ int main()
             }
 
             std::cerr << "Warning: no config.json found, starting with defaults\n";
+
             return cppreference::config::Config{cppreference::config::DefaultsOnly{}};
         }();
 

@@ -93,7 +93,7 @@ namespace cppreference::server
     bool carries_modern_meta(const nlohmann::json& params)
     {
         return params.is_object() && params.contains("_meta") && params["_meta"].is_object() &&
-               params["_meta"].contains(meta_protocol_version);
+            params["_meta"].contains(meta_protocol_version);
     }
 
     nlohmann::json Protocol::result_meta()
@@ -116,10 +116,12 @@ namespace cppreference::server
                         {"type", "object"},
                         {
                             "properties", nlohmann::json{
-                                {"query", nlohmann::json{
-                                    {"type", "string"},
-                                    {"description", "C++ symbol or keyword"}
-                                }}
+                                {
+                                    "query", nlohmann::json{
+                                        {"type", "string"},
+                                        {"description", "C++ symbol or keyword"}
+                                    }
+                                }
                             }
                         },
                         {"required", nlohmann::json::array({"query"})},
@@ -165,7 +167,7 @@ namespace cppreference::server
     }
 
     std::optional<ProtocolResponse> Protocol::handle_request(const nlohmann::json& request,
-                                                            const RequestContext& ctx) const
+                                                             const RequestContext& ctx) const
     {
         if (!request.is_object())
         {
@@ -450,8 +452,7 @@ namespace cppreference::server
             return invalid("Invalid params: params.name must be a non-empty string");
         }
 
-        const auto called_tool = params["name"].get<std::string>();
-        if (called_tool != tool_name)
+        if (const auto called_tool = params["name"].get<std::string>(); called_tool != tool_name)
         {
             return invalid(std::format("Invalid params: unknown tool {}", called_tool));
         }
@@ -461,8 +462,8 @@ namespace cppreference::server
             return invalid("Invalid params: arguments must be an object");
         }
 
-        const auto arguments = params.value("arguments", nlohmann::json::object());
-        if (!arguments.contains("query") || !arguments["query"].is_string() ||
+        if (const auto arguments = params.value("arguments", nlohmann::json::object());
+            !arguments.contains("query") || !arguments["query"].is_string() ||
             arguments["query"].get<std::string>().empty())
         {
             return invalid("Invalid params: arguments.query must be a non-empty string");
