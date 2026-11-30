@@ -3,11 +3,19 @@
 ## Build
 
 ```bash
-cmake -S . -B cmake-build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake -S . -B cmake-build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build cmake-build-debug
 ```
 
 Release: replace `cmake-build-debug` with `cmake-build-release`.
+
+`-G Ninja` is not a preference. With no cache to read, CMake takes its default
+generator — Unix Makefiles on macOS — and Makefiles cannot build named modules:
+the `configuration` dependency dies at `CMakeFiles/configuration.dir/all`. A
+directory configured one way cannot be switched in place, so delete it and
+configure again rather than re-running with a different `-G`. This was measured
+the hard way: the recipe above without `-G Ninja`, on a directory whose cache
+had been wiped, produced two build failures and a test suite that did not exist.
 
 Run: `out/Debug/cppreference-mcp` (binary + `config.json` copied alongside).
 
@@ -34,11 +42,73 @@ dependency version. When the configuration dependency moves, delete
 `out/<type>` alongside the build directory: a binary left behind from the old tree
 loads the new dylib and dies at start-up on a missing module symbol.
 
+A reconfigure racing a build is the one failure here that is not imaginary.
+CLion reloads the CMake project whenever `CMakeLists.txt` changes, and its own
+`cmake` re-runs FetchContent's git step against the same `_deps` checkouts —
+`ps` caught it mid-flight, 24 seconds into a run of its own. The interleaving
+leaves a dependency half cloned, and the symptom is a `clang-scan-deps` failure
+on a header that is plainly present (`'nlohmann/json.hpp' file not found`,
+`'httplib.h' file not found`), once bad enough to break the checkout's git
+metadata. Check with
+`git -C cmake-build-debug/_deps/nlohmann_json-src rev-parse HEAD`, rebuild once
+to let it settle, and stop the IDE reloading this directory — turn its automatic
+reload off, or point its profile at a throwaway directory while a gate runs —
+before reading the failure as a defect in the source. Confirmed 2026-11-30.
+
+A **wiped cache** reads the same way but is the opposite problem. CLion's *Reset
+Cache and Reload Project* deletes `CMakeCache.txt` and `CMakeFiles/`, which takes
+every `.pcm` with it; a language server holding no module files then reports the
+module names in the source as unresolvable. That report is the IDE's, not the
+compiler's: clang has no `module 'X' is ambiguous` diagnostic at all — the
+closest strings in its table are `failed to find module file for module 'X'` and
+`file 'X' has been modified since the module file was built`. So check the tree
+before believing anything about the source:
+
+```bash
+find cmake-build-debug -name '*.pcm' | head     # empty means the tree is gone
+```
+
+If it is empty, delete both build directories *and* `out/<type>` — otherwise the
+stale binary in `out/` answers tests that the new tree never built — and
+configure again with `-G Ninja`. Confirm the same line still compiles under the
+compiler before touching it:
+
+```bash
+/opt/homebrew/opt/llvm/bin/clang++ -std=c++23 -fsyntax-only \
+  @cmake-build-debug/CMakeFiles/<target>.dir/<path>.o.modmap <file>
+```
+
 ## Tests
 
 ```bash
-cmake -S . -B cmake-build-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON
+cmake -S . -B cmake-build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTS=ON
 cmake --build cmake-build-debug
+ctest --test-dir cmake-build-debug --output-on-failure
+```
+
+**Read the build before the tests.** A failed build leaves `ctest` with nothing
+real to run, and it fails in a way that is easy to misread as a result. When
+`out/<type>` no longer holds the binary, `gtest_discover_tests` registers the
+placeholder `cppreference-mcp-tests_NOT_BUILT` and the run says
+`1 tests failed` for a test that was never compiled — the fix is in the build,
+not the suite. When a *stale* binary is still there, the opposite and worse
+thing happens: the old suite passes and the gate looks green while nothing was
+rebuilt. `ctest` says nothing about either case, so gate on the build:
+
+```bash
+cmake --build cmake-build-debug || exit 1
+ctest --test-dir cmake-build-debug --output-on-failure
+```
+
+`ctest` also exits **0** when there are no tests to register at all: an IDE
+reconfigure that resets the cache flips `BUILD_TESTS` back to `OFF`, the suite
+stops being registered, and the command prints `No tests were found!!!` while
+reporting success. A chained gate therefore goes green with the entire suite
+missing — which happened during this work and was caught only because the test
+count was being read. Check the count line, or guard it:
+
+```bash
+ctest --test-dir cmake-build-debug --show-only | grep -q 'Test #' || exit 1
 ctest --test-dir cmake-build-debug --output-on-failure
 ```
 
@@ -46,11 +116,27 @@ Suites: `ParserTest` (markdown conversion), `ProtocolTest` + `EraTest` +
 `HttpStatus` + `VersionLists` (MCP protocol), `HttpPolicy`/`HttpTransport`
 (transport admission and status wiring), `Cache`/`SqliteDb` (storage
 round-trips), `RetryBudget` (retry deadlines), `ConfigTest`/`ConfigTypes`
-(validation), and `module_firewall` (a separate target, not gtest: it imports every
+(validation), `IntegrationTest` (the whole server over a socket), and
+`module_firewall` (a separate target, not gtest: it imports every
 module with no include directories and uses them, so a third-party type in an
 interface fails the build). Test files import the modules they name instead of
 including their headers, and link the layer libraries rather than recompiling their
 sources.
+
+`IntegrationTest` (`tests/integration_tests.cpp`) starts the real `Server` on a
+loopback port the kernel assigned and drives it with JSON-RPC over a socket,
+against a mock cppreference.com in the same process: `client.base_url` points at
+it, `cache.path` at a temporary directory. Both eras, the admission rules
+(including the two a well-behaved client cannot get wrong, which are written to
+the socket as bytes), the tool handler, the parser, the SQLite cache and the
+retry loop all run together, on the path a client actually takes. Nothing leaves
+the process, so the suite needs no network — and the mock's request counters are
+what prove a second lookup was a cache hit, and that a search which found
+nothing fetched no page behind it.
+
+```bash
+./out/Debug/cppreference-mcp-tests --gtest_filter='IntegrationTest.*'
+```
 
 The same rule covers the IDE tools: run the Homebrew pair,
 `/opt/homebrew/opt/llvm/bin/clang-tidy` and `.../clangd`. A bundled clangd
@@ -58,6 +144,24 @@ substitutes its own `-resource-dir` for the compiler named in the compile
 database, so the builtin headers of that compiler go missing — `'stdarg.h' file
 not found`, `unknown type name '__uint32_t'` — and every file fails to parse,
 the module importers first among them.
+
+Matching the *pair* is not enough; it has to be the same **major version** as the
+compiler that wrote the `.pcm` files. Measured 2026-11-30 on
+`src/config/cppreference_config_impl.cpp`, same compilation database, four runs:
+
+| language server | one build tree | both build trees merged |
+| --- | --- | --- |
+| clangd 23 (Homebrew, matches the compiler) | 0 errors | 0 errors |
+| clangd 24 (CLion's bundled fork) | 16 errors | 16 errors |
+
+CLion's clangd logs `Failed to auto-detect resource directory` and asks for
+`…/Cellar/llvm/23.1.6/lib/clang/24`, a directory that does not exist — only
+`lib/clang/23` does. Its module BMIs are unreadable for the same reason, which is
+what surfaces as a red `import configuration;` in the editor. Feeding it both
+targets' entries changes nothing, so the fix is the version, not the project
+model: point the IDE at the Homebrew clangd (`clangd.executable.path` under
+Help → Edit Custom Properties) or move the toolchain and both build trees to the
+same release as the IDE's clangd, and reconfigure from scratch either way.
 
 Coverage (Clang). Every project target is instrumented, not just the test
 binary: the code the suite exercises lives in the module libraries, and
@@ -70,7 +174,7 @@ instrumented object and only the driver pulls the runtime in — a plain
 silently doing nothing, since the profile is collected by the test binary.
 
 ```bash
-cmake -S . -B cmake-build-debug -DBUILD_TESTS=ON -DENABLE_COVERAGE=ON
+cmake -S . -B cmake-build-debug -G Ninja -DBUILD_TESTS=ON -DENABLE_COVERAGE=ON
 cmake --build cmake-build-debug --target cppreference-mcp-tests
 cd out/Debug
 LLVM_PROFILE_FILE=cppreference.profraw ./cppreference-mcp-tests
@@ -107,8 +211,9 @@ so a partition sits beside its primary interface.
 
 ```text
 src/
-├── main.cpp                — entry point, config path resolution, the
-│                             defaults-only fallback when no config.json exists
+├── main.cpp                — entry point: load_configuration(), the config.json
+│                             beside the executable or the defaults, then the
+│                             listener and its exit code
 ├── client/                 — module cppreference.client (static library)
 │   ├── cppreference_client.cppm
 │   │                             primary interface, re-exports both partitions
@@ -150,23 +255,17 @@ src/
 │                             the only unit that includes converter.hpp
 ├── config/                   — module cppreference.config (static library)
 │   ├── cppreference_config.cppm
-│   │                             primary; imports :numeric_setting without
-│   │                             re-exporting it
+│   │                             primary; re-exports the section partitions
 │   ├── cppreference_config_config.cppm
 │   │                             Config: the two constructions, four accessors
-│   ├── cppreference_config_cache_config.cppm      — CacheConfig
-│   ├── cppreference_config_client_config.cppm     — ClientConfig
-│   ├── cppreference_config_content_config.cppm    — ContentConfig
-│   ├── cppreference_config_server_config.cppm     — ServerConfig
+│   ├── cppreference_config_cache_config.cppm      — CacheConfig + its defaults
+│   ├── cppreference_config_client_config.cppm     — ClientConfig + its defaults
+│   ├── cppreference_config_content_config.cppm    — ContentConfig + its default
+│   ├── cppreference_config_server_config.cppm     — ServerConfig + its defaults
 │   ├── cppreference_config_application_config.cppm
 │   │                             ApplicationConfig: the four sections
-│   ├── cppreference_config_defaults_only.cppm
-│   │                             DefaultsOnly tag type
-│   ├── cppreference_config_numeric_setting.cppm
-│   │                             NumericSetting: key + default + range
 │   └── cppreference_config_impl.cpp
-│                             defaults table, apply_defaults(), apply_ranges(),
-│                             the load and validate
+│                             the read and merge, validate(), require_range()
 ├── cache/                    — module cppreference.cache (static library)
 │   ├── cppreference_cache.cppm
 │   │                             Cache: get() query, put() command; one type,
@@ -250,11 +349,11 @@ the layer is the unit of both packaging and build order.
   2026-11-30 with `nm cmake-build-debug/lib/libcppreference_db.a` and
   `.../libcppreference_parser.a`.
 - **A partition the primary imports without re-exporting keeps a type
-  module-internal while leaving it its own file.** `:statement_guard` (it names
-  `sqlite3_stmt*`) and `:numeric_setting` (the loader's row type) are both that.
-  It has to be an *interface* partition, for a dull reason: only an interface
-  partition may carry `export`, and CMake (policy CMP0211) forbids listing one
-  file both in `add_library()` and in the `CXX_MODULES` file set.
+  module-internal while leaving it its own file.** `:statement_guard` is the one
+  that remains (it names `sqlite3_stmt*`). It has to be an *interface* partition,
+  for a dull reason: only an interface partition may carry `export`, and CMake
+  (policy CMP0211) forbids listing one file both in `add_library()` and in the
+  `CXX_MODULES` file set.
 - **The firewall is a build step, not a paragraph.** `tests/module_firewall.cpp`
   imports all six modules with no include directories at all — no `src/`, no
   `sqlite3.h`, no `converter.hpp`, no `httplib.h`, no `json.hpp` — and then uses
@@ -382,6 +481,15 @@ evidence.
   stops retrying on its own, shorter budget (see *Rate Limit Handling*), so
   this wait is the last resort for a request wedged inside cpp-httplib rather
   than the normal end to a backed-off retry loop.
+- **`Server::shutdown()` stops the listener and destroys nothing.** The thread
+  inside `run()` owns the `httplib::Server` until `listen()` returns, and that
+  loop writes its own members on the way out — `stop()` is the last thing its
+  scope guard does. Clearing `http_server_` inside `shutdown()` therefore freed
+  the object from under that thread; AddressSanitizer reported it as a
+  heap-use-after-free the first time `IntegrationTest` stopped a server it had
+  started on another thread. `~Server()` is what destroys the member, so a caller
+  that threaded `run()` joins that thread before letting the `Server` go. The
+  public method now does only what the signal handler already did in production.
 - **SQLite**: Opened with `SQLITE_OPEN_FULLMUTEX`; the `Cache` mutex still
   serializes all access, so the mutex mode is a second line of defence
   rather than the only one.
@@ -448,6 +556,12 @@ evidence.
   of the broken MediaWiki JSON search API (which fails on `::` queries).
 - Regex extracts `/cpp/...` hrefs from search results.
 - Returns the first `cpp/` path (e.g., `cpp/container/vector`).
+- Template arguments are stripped before the query (`std::shared_ptr<int>`
+  becomes `std::shared_ptr`).
+- A search that finds nothing is the end of it: the tool answers `isError` with
+  the query it could not resolve. It used to fall back to a hand-written table
+  of sixty-odd names plus a namespace guess, which invented page titles the
+  search had refused and went stale as the site moved.
 
 ### Page Content
 
@@ -485,7 +599,13 @@ Fetched at configure time via CMake FetchContent:
 
 - `nlohmann/json` v3.11.3 (JSON)
 - `yhirose/cpp-httplib` v0.16.0 (HTTP client, SSL-enabled)
-- `AbstractSoft/thread_pool` (async task queue)
+- `AbstractSoft/thread_pool` (async task queue) — its own `CMakeLists.txt`
+  redirects the archive, library and runtime output directories to
+  `${CMAKE_BINARY_DIR}/../out/<config>`, so its build would otherwise drop
+  `libthread_pool.a` and `thread_pool.hpp` next to our executables. `CMakeLists.txt`
+  pulls the archive back to `<build>/lib`. Keep it that way: the archive is a link
+  input for two targets, and the `POST_BUILD` delete that used to clean `out/` up
+  removed it between the two links, so a clean build failed on the second.
 - `AbstractSoft/configuration` v2.0.4, pinned by tag (JSON config loading) — a
   compiled, module-based library since its 2.0 migration. Not header-only any
   more: it builds as `libconfiguration.<major>.dylib`, a consumer writes `import
@@ -505,20 +625,20 @@ System:
 
 ## Configuration
 
-`config.json` is copied to the output directory alongside the binary on
-every build. Sections and keys are both optional: `cache`, `client`,
-`content` and `server` all fall back to their defaults, and so does any
-single key inside them. Everything that is present is validated at
-startup.
+`config.json` lives **next to the executable** and nowhere else. The build
+copies it into the output directory, which is why that is the only place it is
+looked for: a working directory is not a configuration decision, and reading one
+would make the same binary behave differently depending on how it happened to be
+launched. Sections and keys are both optional: `cache`, `client`, `content` and
+`server` all fall back to their defaults, and so does any single key inside them.
+Everything that is present is validated at startup.
 
-A `config.json` in the working directory takes precedence; otherwise the
-copy next to the executable is used. If neither exists, `main` builds the
-configuration through `Config(DefaultsOnly)` and warns on stderr: every
-section and key comes from the defaults, which is exactly what an empty
-document yields, and the server starts. A file that exists but does not
-parse is still fatal — the operator meant to configure the process. A path
-handed to `Config` explicitly must exist too; only the *searched* default
-location falls back.
+When the file is not beside the binary, `main` builds the configuration through
+`Config()` and warns on stderr, naming the path it looked at: every section and
+key comes from the defaults, which is exactly what an empty document yields, and
+the server starts. A file that is there but does not parse is still fatal — the
+operator meant to configure the process. A path handed to `Config` explicitly must
+exist too; only the location `main` searches falls back.
 
 ```json
 {
@@ -539,22 +659,24 @@ location falls back.
 }
 ```
 
-- Default values live in `cppreference_config_impl.cpp`, not on the section
-  structs in their partitions. Each validated numeric setting is one row of
-  `numeric_settings` — key path, default, lower bound, upper bound — and the
-  four defaults nothing validates sit in the block below it. Seeding
-  (`apply_defaults()`) and bounds checking (`apply_ranges()`) both loop over
-  that table, so a value, its range and its error text cannot drift apart and
-  adding a setting is one row plus one struct field.
-- `apply_defaults()` writes the defaults into the loaded document for any key
-  the file left out (`set_if_absent()`), and only then does the bound read run:
-  the file wins wherever it speaks and the struct fields never stand in for a
-  default. This is not decoration — a read binds into a value-initialised struct,
-  so an absent key keeps zero, false or empty, and without the seeding an omitted
-  key would fall back to that instead of the default.
-- `every_default_within_its_range()` is a `consteval` walk of the table behind
-  a `static_assert`: a default outside its own bounds is a build error, not a
-  startup failure no config file could write away.
+- Default values live on the section structs as member initialisers, one value
+  per field, in the same partition as the field. `Config` starts from those and
+  lets the document overwrite only the keys it names: `get<Section>()`
+  value-initialises the section, so the initialisers are in place, and the
+  library's `bind_member` skips a member the document does not mention. An absent
+  key therefore keeps its initialiser instead of becoming zero, false or empty.
+- The bounds a written value must satisfy live in `validate()`, in the config
+  implementation unit, next to `require_range()`. They describe what a *file* may
+  say, not what the struct holds, so the two are deliberately apart: the struct
+  answers "what happens when the key is absent", the bounds answer "what may the
+  key say". Each message carries the full key path, so the operator learns which
+  line of the file to look at.
+- `Config()` runs the same `validate()` over the structs' own values, so a
+  default that drifted out of its range fails at startup, and in the suite, not
+  only when a file happens to name that key. This is runtime rather than the
+  build-time `static_assert` that used to walk the table: the table is gone, and
+  a `consteval` check beside the structs would have to repeat the bounds the
+  validation already states.
 - Every validated value must be positive; the bounds are `size_t` and each
   field has a lower and an upper limit (`require_range()`, in the config
   implementation unit):
@@ -581,20 +703,19 @@ does. There is no `#include "configuration.hpp"` in this project any more.
 
 - The config implementation unit writes `import configuration;` and works with
   `configuration::configuration` — the class name lost its capital in the 2.0
-  rename. Reads go through `get<T>(key)`, absence is tested with `has(key)`, and
-  defaults are seeded with `set(key, value)`, which creates the intermediate
-  objects a dotted key needs.
+  rename. Reads go through `get<T>(key)`, which value-initialises the target and
+  leaves a member the document does not mention untouched; the section defaults
+  rely on exactly that property.
 - Read and write are two constraints since 2.0.3, `readable` and `storable`, not
-  one. That split is what lets `set_if_absent()` hand the library a `const char*`
-  default — text that can be copied into the document but has nothing to read
-  back into — while every `get<size_t>()` and `get<CacheConfig>()` sits on the
-  readable side. A character type is neither: `set("k", 'c')` used to store 97,
-  and now a `char` field is refused at the call site.
+  one. That split is what lets a `const char*` be stored while only readable
+  types are read back, and every `get<CacheConfig>()` sits on the readable side.
+  A character type is neither: `set("k", 'c')` used to store 97, and now a `char`
+  field is refused at the call site.
 - A key is a dot-separated path whose segments must all be non-empty, since 2.0.3:
   `"cache."`, `".cache"` and `"cache..ttl"` throw where they once read the parent
-  or wrote an empty member. The `numeric_settings` table is the only place this
-  project writes key paths, so that check is what catches a mistyped row at
-  startup rather than a default that silently never lands.
+  or wrote an empty member. This project reads under four section keys — `cache`,
+  `client`, `content`, `server` — so a typo is an error at startup instead of a
+  section that quietly kept its defaults.
 - Each section partition imports the module too, because `fields()` names
   `configuration::field{.name = ..., .ptr = ...}`. That descriptor is the one part
   of the interface a binding consumer cannot avoid. The `Reflectable<T>` base is
@@ -613,8 +734,8 @@ does. There is no `#include "configuration.hpp"` in this project any more.
   `create_output_dir` target (thread_pool defines one), fetch a second GoogleTest,
   and drop the dylib in its own `out/` tree. `SOURCE_SUBDIR no-cmake` stops
   `FetchContent_MakeAvailable()` after the download, and this project compiles the
-  fetched sources into its own `configuration` target — the pattern already used
-  for gumbo and html_md. The `.cppm` files are collected by a glob and go in
+  fetched sources into its own `configuration_lib` target — the pattern already
+  used for gumbo and html_md. The `.cppm` files are collected by a glob and go in
   through the `CXX_MODULES` file set, so a new partition upstream needs no change
   here; `configuration_impl.cpp`, the one unit that includes `json.hpp`, is the
   only source named in `add_library()`.
@@ -733,6 +854,15 @@ and is fixed; the async-signal-safety defect was not.
 
 ## Tooling
 
+- **Comments use American English.** `initialize`, `serialize`, `normalize`,
+  `behavior` - not `initialis`, `serialis`, `normalis`, `behaviour`. Applies to
+  `//` and block comments in every `.cpp`, `.hpp`, `.cppm` under `src/` and
+  `tests/`.
+- Identifiers and wire strings are not comments, so the rule does not apply.
+  Two live examples keep their spelling: the test name
+  `CacheTest.ConcurrentReadersAndWriterSerialise`, and
+  `"notifications/cancelled"`, a JSON-RPC method named by the MCP spec.
+  Renaming that one breaks the protocol, not the style.
 - C++23 required (`#error` guard in source)
 - Dependencies use `FetchContent_MakeAvailable()` only; the deprecated
   `FetchContent_Populate()` (policy `CMP0169`) is not called anywhere
