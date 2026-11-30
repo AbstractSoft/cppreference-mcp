@@ -15,8 +15,8 @@
  * limitations under the License.
  */
 
-// The config layer is a module: the loader, the four section structs and the
-// DefaultsOnly tag all arrive through this import.
+// The config layer is a module: the loader and the four section structs all
+// arrive through this import.
 import cppreference.config;
 
 #include "gtest/gtest.h"
@@ -307,11 +307,11 @@ TEST(ConfigTest, RejectsNegativeHttpPort)
 // ── Numbers outside what an integer can hold ────────────────────────────────
 //
 // 1e300 is a legal JSON number and no integer type holds it. Reading it into a
-// 64-bit integer used to be undefined behaviour that saturated to INT64_MAX on
+// 64-bit integer used to be undefined behavior that saturated to INT64_MAX on
 // arm64, arriving as -1 with only our lower bound left to stop it. The library
 // checks the range before converting now, and these assertions match that
 // specific message rather than any rejection: "does not fit a 64-bit integer" is
-// proof the conversion was refused, where falling back to the old behaviour would
+// proof the conversion was refused, where falling back to the old behavior would
 // surface as our own range text instead. Both messages are the observed ones,
 // captured from a run on 2026-11-30:
 //
@@ -325,10 +325,9 @@ TEST(ConfigTest, RejectsFloatBeyondAnyIntegerRange)
 
 // ── Defaults for keys the file leaves out ────────────────────────────────────
 //
-// The default values live in config.cpp, not on the config structs, and they
-// reach the structs by seeding the document before the read. These tests are
-// what keeps that indirection honest: a default that was only moved and not
-// applied shows up here as zero, false or empty.
+// The default values are member initializers on the section structs, and the file
+// overwrites only the keys it names. These tests are what keeps the merge honest:
+// a key that stopped keeping its initializer shows up here as zero, false or empty.
 
 TEST(ConfigTest, EmptyDocumentUsesEveryDefault)
 {
@@ -394,8 +393,6 @@ TEST(ConfigTest, NonObjectSectionIsRejected)
 // ── Starting with no config file at all ──────────────────────────────────────
 namespace
 {
-    using cppreference::config::DefaultsOnly;
-
     // Every accessor, compared field by field. A new config field has to join
     // this list, which is the point: the no-file path and the empty-document
     // path must agree on all of it, not on whichever fields a test happens to
@@ -425,17 +422,17 @@ namespace
 TEST(ConfigTest, NoFileGivesExactlyWhatAnEmptyDocumentGives)
 {
     const Config from_empty_document{TempConfig{"{}"}.path()};
-    const Config without_file{DefaultsOnly{}};
+    const Config without_file{};
 
     expect_same_config(without_file, from_empty_document);
-    expect_same_config(without_file, Config{DefaultsOnly{}});
+    expect_same_config(without_file, Config{});
 }
 
-TEST(ConfigTest, DefaultsOnlyIsAValidConfiguration)
+TEST(ConfigTest, DefaultsAreAValidConfiguration)
 {
-    // The defaults are validated like any file value, so the no-file path cannot
-    // smuggle through a section that main would later reject.
-    EXPECT_NO_THROW(Config{DefaultsOnly{}});
+    // Config() runs the same bounds check a file value goes through, so a default
+    // that drifted out of its range fails here rather than reaching the server.
+    EXPECT_NO_THROW(Config{});
 }
 
 TEST(ConfigTest, NamedConfigFileMustExist)

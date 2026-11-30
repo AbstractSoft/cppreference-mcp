@@ -22,7 +22,6 @@ module;
 export module cppreference.config:config;
 
 import :application_config;
-import :defaults_only;
 
 // The accessors below name the section types, and reachability through
 // :application_config's own imports is not something to lean on: the standard's
@@ -35,12 +34,12 @@ import :server_config;
 
 namespace cppreference::config
 {
-    // Loads config.json into ApplicationConfig and validates every value it read.
+    // Loads config.json into ApplicationConfig and validates every value it holds.
     //
     // The section structs are siblings in this module, in their own partitions --
     // cache_config, client_config, content_config, server_config, application_config
-    // -- and carry no default values: those are in the implementation unit, next to
-    // the bounds they must satisfy.
+    // -- and each carries its own defaults as member initializers. A file overrides
+    // only the keys it names; everything else keeps the value written on the struct.
     //
     // This partition names no type from the configuration library: how the document
     // is read is the implementation unit's business, so nothing that only asks a
@@ -53,9 +52,10 @@ namespace cppreference::config
         // explicitly is a promise about that file, not a hint.
         explicit Config(std::string_view config_path);
 
-        // No file. Every section and key falls back to its default in the
-        // implementation unit; the defaults are validated like any file value.
-        explicit Config(DefaultsOnly);
+        // No file. Every field keeps the default written on its section struct, and
+        // the same bounds check runs, so a default that drifted out of range is
+        // refused here as well.
+        Config();
 
         ~Config() = default;
         Config(const Config&) = default;

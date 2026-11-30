@@ -20,6 +20,7 @@ import cppreference.config;
 #include "server/server.hpp"
 #include <filesystem>
 #include <iostream>
+#include <system_error>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -33,14 +34,15 @@ import cppreference.config;
 
 namespace
 {
-    std::string get_exe_dir()
+    // Empty when the platform call cannot report the executable's location.
+    std::filesystem::path get_exe_dir()
     {
 #if defined(__APPLE__)
         char path[PATH_MAX];
         uint32_t size = sizeof(path);
         if (_NSGetExecutablePath(path, &size) == 0)
         {
-            return std::filesystem::path{path}.parent_path().string();
+            return std::filesystem::path{path}.parent_path();
         }
 #elif defined(__linux__)
         char path[PATH_MAX];
@@ -48,50 +50,81 @@ namespace
         if (len != -1)
         {
             path[len] = '\0';
-            return std::filesystem::path{path}.parent_path().string();
+            return std::filesystem::path{path}.parent_path();
         }
 #endif
         return {};
+    }
+
+    // The config.json that belongs to this executable, or an empty path meaning
+    // "no file — use the defaults".
+    //
+    // Beside the binary is the only place it is looked for. A working directory is
+    // not a configuration decision, so reading from one would make the same binary
+    // behave differently depending on how it happened to be launched.
+    std::filesystem::path find_config_file()
+    {
+        const auto exe_dir = get_exe_dir();
+        if (exe_dir.empty())
+        {
+            std::cerr << "Warning: cannot locate the executable, starting with defaults\n";
+            return {};
+        }
+
+        // operator/ keeps the separator bookkeeping to itself: the binary's
+        // directory plus the file name, whatever platform either came from.
+        auto config_file = exe_dir / "config.json";
+
+        // The error_code overload because this runs outside main's try, where the
+        // throwing one would terminate the process instead of reporting a reason.
+        std::error_code inspected;
+        if (std::filesystem::exists(config_file, inspected))
+        {
+            return config_file;
+        }
+
+        // Absence is the normal case for a binary shipped without a config file; a
+        // path that cannot be inspected is not, so the two say different things.
+        if (inspected)
+        {
+            std::cerr << "Warning: cannot inspect " << config_file.string() << ": "
+                << inspected.message() << ", starting with defaults\n";
+        }
+        else
+        {
+            std::cerr << "Warning: no config.json at " << config_file.string()
+                << ", starting with defaults\n";
+        }
+
+        return {};
+    }
+
+    // The configuration this process runs on: the config.json beside the executable,
+    // or the defaults when it is not there.
+    //
+    // A missing file is not a failure — every section and key has a default, which is
+    // what an empty document yields, and find_config_file() has already said which
+    // path it looked at. A file that is present but cannot be read or parsed throws,
+    // because the operator meant to configure this process and something about it is
+    // wrong; main reports that and stops.
+    cppreference::config::Config load_configuration()
+    {
+        const auto config_file = find_config_file();
+
+        if (config_file.empty())
+        {
+            return cppreference::config::Config{};
+        }
+
+        return cppreference::config::Config{config_file.string()};
     }
 } // namespace
 
 int main()
 {
-    std::string config_path = "config.json";
-
-    // Prefer a config in the working directory, falling back to the one next
-    // to the executable.
-    if (!std::filesystem::exists(config_path))
-    {
-        if (auto exe_dir = get_exe_dir(); !exe_dir.empty())
-        {
-            if (auto fallback_path = exe_dir + "/" + config_path; std::filesystem::exists(fallback_path))
-            {
-                config_path = fallback_path;
-            }
-        }
-    }
-
     try
     {
-        // A missing config.json is not a failure: every section and key has a
-        // default, so the server starts from those — the same values an empty
-        // document yields — and logs the port it bound. A file that exists but
-        // cannot be read stays fatal, because the operator meant to configure
-        // this process and something about it is wrong.
-        const cppreference::config::Config cfg = [&]
-        {
-            if (std::filesystem::exists(config_path))
-            {
-                return cppreference::config::Config{config_path};
-            }
-
-            std::cerr << "Warning: no config.json found, starting with defaults\n";
-
-            return cppreference::config::Config{cppreference::config::DefaultsOnly{}};
-        }();
-
-        cppreference::server::Server server{cfg};
+        cppreference::server::Server server{load_configuration()};
         server.run();
     }
     catch (const std::exception& e)

@@ -30,8 +30,9 @@ import :server_config;
 
 namespace cppreference::config
 {
-    // The whole document, as four sections. Held by value inside Config, so its
-    // members are assigned by the loader before anyone can read them.
+    // The whole document, as four sections. Held by value inside Config, so it is
+    // either standing at the defaults the sections initialize themselves or the
+    // result of the loader overwriting them.
     //
     // Config reads the four sections by name rather than binding this struct, so
     // fields() is here for a reader who wants the whole document in one call — the

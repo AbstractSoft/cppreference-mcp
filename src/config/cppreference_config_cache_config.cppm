@@ -27,8 +27,12 @@ import configuration;
 
 namespace cppreference::config
 {
-    // Defaults for these fields live in the implementation unit, next to the bounds
-    // they have to agree with; Config seeds them into the document before the read.
+    // The initializers are the defaults. Config starts from this struct and the
+    // file overwrites only the fields it names, so a key that is absent keeps what
+    // stands here — the binding skips an absent member rather than zeroing it.
+    //
+    // The bounds a written value must also satisfy stay in the implementation
+    // unit: they describe what a *file* may say, not what this struct holds.
     //
     // The import above is here because fields() names the library's field
     // descriptor: binding a struct is the one thing the module interface cannot
@@ -36,10 +40,10 @@ namespace cppreference::config
     // when it has fields(), and nothing else.
     export struct CacheConfig
     {
-        bool enabled;
-        std::string path;
-        size_t default_ttl_seconds;
-        size_t max_size_mb;
+        bool enabled = true;
+        std::string path = "./cache.db";
+        size_t default_ttl_seconds = 300;
+        size_t max_size_mb = 50;
 
         static constexpr auto fields()
         {

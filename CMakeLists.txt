@@ -374,11 +374,10 @@ target_sources(cppreference_protocol PUBLIC FILE_SET CXX_MODULES FILES
         src/server/cppreference_protocol_request_headers.cppm
 )
 
-# The configuration layer: the loader, the sections it produces, and the tag that
-# selects the no-file path. The settings table and its row type stay inside the
-# module — :numeric_setting is imported by the primary, not re-exported — so a
-# consumer reads validated values and never sees a range descriptor or a JSON
-# document.
+# The configuration layer: the loader and the section types it produces. Each
+# section carries its defaults as member initialisers; the bounds a written value
+# must satisfy stay in the implementation unit, so a consumer reads validated
+# values and never sees a range descriptor or a JSON document.
 add_library(cppreference_config STATIC
         src/config/cppreference_config_impl.cpp
 )
@@ -390,8 +389,6 @@ target_sources(cppreference_config PUBLIC FILE_SET CXX_MODULES FILES
         src/config/cppreference_config_client_config.cppm
         src/config/cppreference_config_content_config.cppm
         src/config/cppreference_config_server_config.cppm
-        src/config/cppreference_config_numeric_setting.cppm
-        src/config/cppreference_config_defaults_only.cppm
 )
 # PUBLIC, and unlike the two above: the section partitions name the library's field
 # descriptor in their bodies, so an importer of cppreference.config must be able to

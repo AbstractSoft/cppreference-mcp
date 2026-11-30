@@ -206,9 +206,9 @@ int main()
         }
         std::filesystem::remove(cache_path);
 
-        const config::Config defaults{config::DefaultsOnly{}};
+        const config::Config defaults{};
         expect(defaults.get_cache_config().default_ttl_seconds == 300,
-               "the seeded defaults reach a caller with no JSON type in between");
+               "the struct's own defaults reach a caller with no JSON type in between");
         expect(defaults.get_server_config().http_port == 8082, "the server section loads");
         expect(defaults.get_cache_config().path == "./cache.db", "a string default survives the read");
     }

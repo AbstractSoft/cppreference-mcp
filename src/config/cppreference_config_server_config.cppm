@@ -26,12 +26,12 @@ import configuration;
 
 namespace cppreference::config
 {
-    // Defaults for these fields live in the implementation unit, next to the bounds
-    // they have to agree with; Config seeds them into the document before the read.
+    // The initializers are the defaults; see CacheConfig for how the file
+    // overwrites them one key at a time.
     export struct ServerConfig
     {
-        size_t thread_pool_size;
-        unsigned int http_port;
+        size_t thread_pool_size = 10;
+        unsigned int http_port = 8082;
 
         static constexpr auto fields()
         {

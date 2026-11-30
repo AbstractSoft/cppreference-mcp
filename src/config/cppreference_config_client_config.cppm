@@ -27,14 +27,14 @@ import configuration;
 
 namespace cppreference::config
 {
-    // Defaults for these fields live in the implementation unit, next to the bounds
-    // they have to agree with; Config seeds them into the document before the read.
+    // The initializers are the defaults; see CacheConfig for how the file
+    // overwrites them one key at a time.
     export struct ClientConfig
     {
-        std::string base_url;
-        size_t timeout_seconds;
-        size_t rate_limit_retry_delay_ms;
-        size_t max_retries;
+        std::string base_url = "https://en.cppreference.com";
+        size_t timeout_seconds = 10;
+        size_t rate_limit_retry_delay_ms = 1000;
+        size_t max_retries = 3;
 
         static constexpr auto fields()
         {

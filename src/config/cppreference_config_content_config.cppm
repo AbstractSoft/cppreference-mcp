@@ -25,11 +25,11 @@ import configuration;
 
 namespace cppreference::config
 {
-    // Default for this field lives in the implementation unit, next to the other
-    // defaults.
+    // The initializer is the default; see CacheConfig for how the file
+    // overwrites it.
     export struct ContentConfig
     {
-        bool dump_files;
+        bool dump_files = false;
 
         static constexpr auto fields()
         {
