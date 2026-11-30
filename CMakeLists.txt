@@ -181,6 +181,23 @@ set(BUILD_TESTS OFF)
 FetchContent_MakeAvailable(thread_pool)
 unset(BUILD_TESTS)
 
+# thread_pool's own CMakeLists redirects its archive to
+# ${CMAKE_BINARY_DIR}/../out/<config> — the repo's out/ directory, next to our
+# executables — and copies its header there as well. Pull the archive back into
+# <build>/lib, where every other archive this project produces already lands.
+#
+# The file is a link input, not litter: cppreference-mcp and
+# cppreference-mcp-tests both take thread_pool::thread_pool, and the delete step
+# further down removed it between the two links. A clean rebuild then failed on the
+# second one with "no such file or directory: out/Debug/libthread_pool.a", which is
+# what surfaced this on 2026-11-30 — the tests target started linking thread_pool
+# when the integration suite came in, so a cleanup that had only ever deleted a
+# file nobody else needed turned into a broken build.
+if(TARGET thread_pool)
+    set_target_properties(thread_pool PROPERTIES
+            ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+endif()
+
 # Fetch configuration from GitHub.
 #
 # Since v2.0.0 this is a module-based, compiled library rather than a header-only
@@ -246,27 +263,30 @@ string(REGEX MATCH "^[0-9]+" CONFIGURATION_LIBRARY_SOVERSION "${CONFIGURATION_LI
 # belongs to the file set. configuration_impl.cpp is the only ordinary translation
 # unit — the one place upstream includes json.hpp.
 file(GLOB _configuration_modules "${configuration_SOURCE_DIR}/src/*.cppm")
-add_library(configuration SHARED "${configuration_SOURCE_DIR}/src/configuration_impl.cpp")
+add_library(configuration_lib SHARED "${configuration_SOURCE_DIR}/src/configuration_impl.cpp")
 # BASE_DIRS is not decoration. A CXX_MODULES file set defaults to the project's
 # source directory as its base, and the fetched sources are only under that base
 # when the build directory sits inside the tree. Configure with a build directory
 # elsewhere — a CI runner, a sibling build/, an IDE that keeps its own — and CMake
 # rejects every .cppm with "must be one of the file set's base directories". Naming
 # the dependency's own source directory makes the target correct either way.
-target_sources(configuration PUBLIC FILE_SET CXX_MODULES BASE_DIRS ${configuration_SOURCE_DIR}
+target_sources(configuration_lib PUBLIC FILE_SET CXX_MODULES BASE_DIRS ${configuration_SOURCE_DIR}
     FILES ${_configuration_modules})
-target_link_libraries(configuration PRIVATE nlohmann_json::nlohmann_json)
+target_link_libraries(configuration_lib PRIVATE nlohmann_json::nlohmann_json)
 # Shared on purpose: the JSON code is compiled once here instead of into every
 # binary that reads a config file. The version properties mirror upstream's own
 # target so the artifact has the same install name (libconfiguration.<major>.dylib).
-set_target_properties(configuration PROPERTIES
+set_target_properties(configuration_lib PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    # The CMake target is configuration_lib so it cannot be confused with the C++ module
+    # named configuration; the artifact keeps upstream's name.
+    OUTPUT_NAME configuration
     CXX_STANDARD 23
     CXX_STANDARD_REQUIRED ON
     VERSION ${CONFIGURATION_LIBRARY_VERSION}
     SOVERSION ${CONFIGURATION_LIBRARY_SOVERSION}
 )
-add_library(configuration::configuration ALIAS configuration)
+add_library(configuration::configuration ALIAS configuration_lib)
 
 # SQLite3
 find_package(SQLite3 REQUIRED)
@@ -467,17 +487,16 @@ add_custom_command(TARGET cppreference-mcp POST_BUILD
         "$<TARGET_FILE_DIR:cppreference-mcp>/config.json"
 )
 
-# Clean up the artifacts thread_pool's own CMakeLists drops next to our binary.
-# It overrides the archive and runtime output directories to
-# ${CMAKE_BINARY_DIR}/../out/<config> — the top-level build directory's parent, so
-# repo out/<config> — and copies its header there in a POST_BUILD step of its own.
-# The libgumbo.a, libhtml_md.a and converter.hpp removals that used to sit here are
-# gone: those archives belong to targets this project defines, so they land in
-# <build>/lib as configured, and nothing has copied converter.hpp since html_md
-# stopped being added as a subdirectory. Verified 2026-11-29 against a clean build.
+# The one artifact worth removing from out/<config>: thread_pool's POST_BUILD step
+# copies its public header next to our binary, and a stray thread_pool.hpp sitting
+# beside the executable is noise that a reader could mistake for a shipped file.
+#
+# There is no longer a libthread_pool.a line here, and one must never come back:
+# the archive's output directory is redirected to <build>/lib above, and it is the
+# file both cppreference-mcp and cppreference-mcp-tests link. Deleting it after the
+# first of the two links made the second fail on a missing input.
 add_custom_command(TARGET cppreference-mcp POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:cppreference-mcp>/thread_pool.hpp"
-        COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:cppreference-mcp>/libthread_pool.a"
 )
 
 # C++23 features
