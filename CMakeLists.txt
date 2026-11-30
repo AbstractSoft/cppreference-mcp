@@ -1,5 +1,73 @@
-cmake_minimum_required(VERSION 3.27)
+# 3.30 is the floor the configuration dependency asks for: the CXX_MODULES file
+# set that carries its module interface units needs CMake's module support.
+cmake_minimum_required(VERSION 3.30)
+
+# Toolchain selection, before project() decides.
+# The configuration dependency is built on named modules, and Apple clang has
+# none (it rejects both `import` and `export module`). A consumer has to compile
+# the module with the same toolchain that produced it, so this project needs
+# upstream LLVM too, not just the library. Homebrew's llvm formula is upstream
+# LLVM, so on macOS the build prefers it over whatever the IDE picked. This runs
+# before project() because that is where the compiler is chosen, and it replaces
+# only an Apple path or an unset compiler: any other compiler named on the command
+# line or in the cache is left alone. The same block runs upstream, where it is
+# useless to a FetchContent consumer because the parent's project() has already
+# fixed the compiler.
+option(CPPREFERENCE_PREFER_LLVM
+        "Use Homebrew LLVM instead of Apple clang on macOS" ON)
+
+if(CPPREFERENCE_PREFER_LLVM AND CMAKE_HOST_APPLE AND NOT CMAKE_CROSSCOMPILING)
+    set(_llvm_root "")
+    foreach(_prefix IN ITEMS "/opt/homebrew/opt/llvm" "/usr/local/opt/llvm")
+        if(EXISTS "${_prefix}/bin/clang++")
+            set(_llvm_root "${_prefix}")
+            break()
+        endif()
+    endforeach()
+
+    set(_apple_pattern "^/usr/bin/|Xcode.*usr/bin/|CommandLineTools")
+
+    foreach(_var IN ITEMS CMAKE_C_COMPILER CMAKE_CXX_COMPILER)
+        set(_current "${${_var}}")
+        if(_llvm_root AND (_current STREQUAL "" OR _current MATCHES "${_apple_pattern}"))
+            if(_var STREQUAL "CMAKE_C_COMPILER")
+                set(_replacement "${_llvm_root}/bin/clang")
+                set(_doc "C compiler")
+            else()
+                set(_replacement "${_llvm_root}/bin/clang++")
+                set(_doc "C++ compiler")
+            endif()
+            if(NOT _current STREQUAL _replacement)
+                set(${_var} "${_replacement}" CACHE FILEPATH "${_doc}" FORCE)
+                if(_current STREQUAL "")
+                    message(STATUS "${_var}: using upstream LLVM at ${_llvm_root} "
+                            "(Apple clang has no named modules)")
+                else()
+                    message(STATUS "${_var}: ${_current} has no named modules; "
+                            "using upstream LLVM at ${_llvm_root}")
+                endif()
+            endif()
+        endif()
+    endforeach()
+endif()
+
 project(cppreference-mcp VERSION 1.0.0 LANGUAGES C CXX)
+
+# Stop here with the fix spelled out rather than letting the compiler fail later
+# on a module syntax error, deep inside the configuration dependency.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    message(FATAL_ERROR
+            "Apple clang does not support named modules, and the configuration "
+            "dependency needs them.\n"
+            "Install upstream LLVM and configure with it:\n"
+            "  brew install llvm\n"
+            "  cmake -S . -B cmake-build-debug -DCMAKE_CXX_COMPILER="
+            "/opt/homebrew/opt/llvm/bin/clang++\n"
+            "A build directory configured with Apple clang has to be deleted and "
+            "configured again: CMake will not change the compiler of an existing "
+            "cache. Pass -DCPPREFERENCE_PREFER_LLVM=OFF to opt out of the "
+            "selection above, but this project cannot build without named modules.")
+endif()
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,21 +114,31 @@ list(PREPEND CMAKE_PREFIX_PATH /opt/homebrew)
 set(OPENSSL_ROOT_DIR /opt/homebrew/opt/openssl)
 
 # FetchContent for dependencies
+#
+# Shallow clones where they help: FetchContent re-runs its git step on every
+# reconfigure — that is not something UPDATE_DISCONNECTED stops, it was tried and
+# the clones still ran — and cloning the full history of seven repositories is most
+# of what a reconfigure costs. A shallow checkout shrinks the window in which a
+# reconfigure holds a dependency tree part-written while a build is reading it,
+# which is how a header gets reported missing and then found again. It narrows that
+# race, it does not close it: a reconfigure and a build must still not overlap, and
+# no setting here makes them not overlap.
 include(FetchContent)
 
 # JSON is a direct dependency of this project, not a transitive one: the
 # protocol, server, transport and client sources name nlohmann::json in their
-# own declarations. The configuration library fetches it too, but that
-# CMakeLists.txt is never processed here (see the SOURCE_SUBDIR no-cmake note
-# below), so its target cannot be relied on.
+# own declarations. The configuration library uses it too, but keeps it a private
+# dependency since v2.0.0 — it is compiled into that library and never offered to
+# a consumer — so its target cannot be relied on here.
 #
 # SYSTEM keeps the headers off the user-header search path: without it they
 # arrive as -I, so a warning from upstream json.hpp lands in our build output.
-# The test and fuzz targets already got -isystem for gtest the same way.
+# The test target already got -isystem for gtest the same way.
 FetchContent_Declare(
         nlohmann_json
         GIT_REPOSITORY https://github.com/nlohmann/json.git
         GIT_TAG v3.11.3
+        GIT_SHALLOW TRUE
         SYSTEM
 )
 FetchContent_MakeAvailable(nlohmann_json)
@@ -69,6 +147,7 @@ FetchContent_Declare(
         cpp-httplib
         GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
         GIT_TAG v0.16.0
+        GIT_SHALLOW TRUE
 )
 # This project does not need Brotli. Keeping it off also avoids build failures
 # when a Homebrew upgrade leaves a stale Brotli path in the CMake cache.
@@ -85,26 +164,92 @@ set(BUILD_TESTS OFF)
 FetchContent_MakeAvailable(thread_pool)
 unset(BUILD_TESTS)
 
-# Fetch configuration from GitHub (header-only, fetch sources only).
-# The upstream project is deliberately not added to the build: its
-# CMakeLists.txt would define a second create_output_dir target and pull in
-# GoogleTest. Pointing SOURCE_SUBDIR at a directory that has no
-# CMakeLists.txt makes FetchContent_MakeAvailable() stop after downloading,
-# which is the supported replacement for FetchContent_Populate().
+# Fetch configuration from GitHub.
+#
+# Since v2.0.0 this is a module-based, compiled library rather than a header-only
+# one: a consumer writes `import configuration;` and links
+# configuration::configuration. The JSON implementation sits inside it behind
+# opaque handles, so nothing that imports the module names nlohmann::json or
+# instantiates a JSON template.
+#
+# Upstream's CMakeLists.txt is still deliberately not processed. It would define a
+# second create_output_dir target (thread_pool defines one), fetch a second copy
+# of GoogleTest, and drop the dylib in its own out/ tree. The sources are compiled
+# into a target of our own below, which is the same download-only pattern used for
+# gumbo and html_md. Pointing SOURCE_SUBDIR at a directory that has no
+# CMakeLists.txt makes FetchContent_MakeAvailable() stop after downloading, which
+# is the supported replacement for FetchContent_Populate().
+#
+# The tag is the pin, and bumping it is a deliberate act here rather than
+# whatever main happens to hold at configure time: 2.0.1 through 2.0.3 each landed
+# a semantics change (the integer-fit check, the readable/storable split, key
+# validation), and an unpinned branch let any of them break this build without a
+# commit in it — 2.0.2 did, in seven config tests. Tags are what nlohmann,
+# cpp-httplib, GoogleTest and gumbo are pinned to for the same reason. Shallow
+# because the tag is immutable, so there is no history to keep for a re-checkout.
+# thread_pool and html_md stay on main, which is a real exposure rather than a
+# safe default: an upstream html_md change can break the parser suite just the
+# same way. They are left tracking because neither is in the middle of a
+# migration the way this one was.
 FetchContent_Declare(
     configuration
     GIT_REPOSITORY https://github.com/AbstractSoft/configuration.git
-    GIT_TAG main
+    GIT_TAG v2.0.4
+    GIT_SHALLOW TRUE
     SOURCE_SUBDIR no-cmake
 )
 FetchContent_MakeAvailable(configuration)
 
-add_library(configuration_lib INTERFACE)
-target_include_directories(configuration_lib INTERFACE
-    ${configuration_SOURCE_DIR}/include
+# The library's version, read out of the fetched project() line rather than written
+# down here. It sets the dylib's install name and soname, so a copy in this file is
+# one more thing that can disagree with the dependency: with the read in place,
+# bumping the reference upstream moves the artifact name here without a second
+# edit. Pass -DCONFIGURATION_LIBRARY_VERSION to override the read, which is also
+# the escape hatch if upstream ever changes the shape of that line.
+if(NOT CONFIGURATION_LIBRARY_VERSION)
+    file(STRINGS "${configuration_SOURCE_DIR}/CMakeLists.txt" _configuration_version
+            REGEX "^project\\(configuration VERSION [0-9.]+")
+    if(NOT _configuration_version MATCHES "VERSION ([0-9.]+)")
+        message(FATAL_ERROR
+                "Could not read the configuration library version from "
+                "${configuration_SOURCE_DIR}/CMakeLists.txt. The project() line it "
+                "is read from has changed shape. Configure with "
+                "-DCONFIGURATION_LIBRARY_VERSION=<version> and fix this read.")
+    endif()
+    set(CONFIGURATION_LIBRARY_VERSION "${CMAKE_MATCH_1}")
+endif()
+# The soname carries the major only, which is what an ABI break has to look like
+# to a consumer that links the dylib without rebuilding it.
+string(REGEX MATCH "^[0-9]+" CONFIGURATION_LIBRARY_SOVERSION "${CONFIGURATION_LIBRARY_VERSION}")
+
+# The interface is split into one partition per type, with a primary unit that only
+# re-exports them. The glob keeps this recipe working when upstream adds a
+# partition. Module units go through the CXX_MODULES file set and not through
+# add_library(): naming one in both places makes CMake warn that the source already
+# belongs to the file set. configuration_impl.cpp is the only ordinary translation
+# unit — the one place upstream includes json.hpp.
+file(GLOB _configuration_modules "${configuration_SOURCE_DIR}/src/*.cppm")
+add_library(configuration SHARED "${configuration_SOURCE_DIR}/src/configuration_impl.cpp")
+# BASE_DIRS is not decoration. A CXX_MODULES file set defaults to the project's
+# source directory as its base, and the fetched sources are only under that base
+# when the build directory sits inside the tree. Configure with a build directory
+# elsewhere — a CI runner, a sibling build/, an IDE that keeps its own — and CMake
+# rejects every .cppm with "must be one of the file set's base directories". Naming
+# the dependency's own source directory makes the target correct either way.
+target_sources(configuration PUBLIC FILE_SET CXX_MODULES BASE_DIRS ${configuration_SOURCE_DIR}
+    FILES ${_configuration_modules})
+target_link_libraries(configuration PRIVATE nlohmann_json::nlohmann_json)
+# Shared on purpose: the JSON code is compiled once here instead of into every
+# binary that reads a config file. The version properties mirror upstream's own
+# target so the artifact has the same install name (libconfiguration.<major>.dylib).
+set_target_properties(configuration PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    VERSION ${CONFIGURATION_LIBRARY_VERSION}
+    SOVERSION ${CONFIGURATION_LIBRARY_SOVERSION}
 )
-target_link_libraries(configuration_lib INTERFACE nlohmann_json::nlohmann_json)
-add_library(configuration::configuration ALIAS configuration_lib)
+add_library(configuration::configuration ALIAS configuration)
 
 # SQLite3
 find_package(SQLite3 REQUIRED)
@@ -150,63 +295,156 @@ add_library(html_md STATIC "${html_md_SOURCE_DIR}/src/converter.cpp")
 target_include_directories(html_md PUBLIC "${html_md_SOURCE_DIR}/include")
 target_link_libraries(html_md PRIVATE gumbo)
 
+# ── Project modules ──────────────────────────────────────────────────────────
+#
+# One module per layer, one interface partition per type — the header-per-type
+# rule this repo keeps, expressed as partitions instead of files. A module's
+# partitions must live in a single target, and one target cannot host two modules
+# where one imports the other, so each layer is its own static library that the
+# executable, the tests and the firewall target link.
+#
+# The storage layer. Its interface names neither sqlite3* nor sqlite3_stmt*: the
+# handle and the prepared statements sit in SqliteDb::impl, inside the
+# implementation unit, which is the only file in the layer that includes
+# sqlite3.h. StatementGuard lives in an interface partition that the primary
+# imports without re-exporting, so consumers can reach it but not name it.
+add_library(cppreference_db STATIC
+        src/db/cppreference_db_impl.cpp
+)
+target_sources(cppreference_db PUBLIC FILE_SET CXX_MODULES FILES
+        src/db/cppreference_db.cppm
+        src/db/cppreference_db_sqlite_error.cppm
+        src/db/cppreference_db_sqlite_db.cppm
+        src/db/cppreference_db_statement_guard.cppm
+)
+# PRIVATE, and it matters twice over: the C library is the implementation unit's
+# business, and a static archive cannot carry its own dependency, so consumers
+# inherit the link while gaining no include directory to sqlite3.h with. That
+# absence is what the firewall target tests.
+target_link_libraries(cppreference_db PRIVATE ${SQLITE3_LIBRARIES})
+if(NOT SQLITE3_LIBRARIES)
+    target_link_libraries(cppreference_db PRIVATE sqlite3)
+endif()
+
+# The HTML-to-markdown layer. The converter and gumbo behind it stay inside the
+# implementation unit, so the interface is std::string in, std::string out.
+add_library(cppreference_parser STATIC
+        src/parser/cppreference_parser_impl.cpp
+)
+target_sources(cppreference_parser PUBLIC FILE_SET CXX_MODULES FILES
+        src/parser/cppreference_parser.cppm
+        src/parser/cppreference_parser_section.cppm
+        src/parser/cppreference_parser_html_to_md.cppm
+)
+target_link_libraries(cppreference_parser PRIVATE html_md)
+# PRIVATE for the same reason as the C library above: converter.hpp is the
+# implementation unit's business, and importing the parser should not put html_md
+# or gumbo on a consumer's search path.
+target_include_directories(cppreference_parser PRIVATE ${html_md_SOURCE_DIR}/include)
+
+# The JSON-free vocabulary of the protocol: the era a request is served under, the
+# mirrored streamable-HTTP headers a modern request must carry, and the facts the
+# transport admission rules read. The partitions carry the definitions, so the
+# implementation unit below has nothing in it but its own declaration — see the
+# comment there for why the file is still required.
+add_library(cppreference_protocol STATIC
+        src/server/cppreference_protocol_impl.cpp
+)
+target_sources(cppreference_protocol PUBLIC FILE_SET CXX_MODULES FILES
+        src/server/cppreference_protocol.cppm
+        src/server/cppreference_protocol_era.cppm
+        src/server/cppreference_protocol_request_context.cppm
+        src/server/cppreference_protocol_request_headers.cppm
+)
+
+# The configuration layer: the loader, the sections it produces, and the tag that
+# selects the no-file path. The settings table and its row type stay inside the
+# module — :numeric_setting is imported by the primary, not re-exported — so a
+# consumer reads validated values and never sees a range descriptor or a JSON
+# document.
+add_library(cppreference_config STATIC
+        src/config/cppreference_config_impl.cpp
+)
+target_sources(cppreference_config PUBLIC FILE_SET CXX_MODULES FILES
+        src/config/cppreference_config.cppm
+        src/config/cppreference_config_config.cppm
+        src/config/cppreference_config_application_config.cppm
+        src/config/cppreference_config_cache_config.cppm
+        src/config/cppreference_config_client_config.cppm
+        src/config/cppreference_config_content_config.cppm
+        src/config/cppreference_config_server_config.cppm
+        src/config/cppreference_config_numeric_setting.cppm
+        src/config/cppreference_config_defaults_only.cppm
+)
+# PUBLIC, and unlike the two above: the section partitions name the library's field
+# descriptor in their bodies, so an importer of cppreference.config must be able to
+# load configuration's module interface too. The dylib arrives with it.
+target_link_libraries(cppreference_config PUBLIC configuration::configuration)
+
+# The cache layer. One type, so one interface unit and no partitions; the storage
+# module it is built on stays behind it, and the destructor that needs SqliteDb
+# complete is compiled here rather than at every site that owns a Cache.
+add_library(cppreference_cache STATIC
+        src/cache/cppreference_cache_impl.cpp
+)
+target_sources(cppreference_cache PUBLIC FILE_SET CXX_MODULES FILES
+        src/cache/cppreference_cache.cppm
+)
+# PUBLIC on purpose, unlike the other two: Cache's interface names db::SqliteDb in a
+# member, so an importer of cppreference.cache must be able to load the storage
+# module's interface as well.
+target_link_libraries(cppreference_cache PUBLIC cppreference_db)
+
+# The HTTP client layer: the client and the retry budget that bounds it. The
+# cpp-httplib client sits in Client::impl, so importing this module puts neither
+# httplib.h nor a json type on a consumer's path.
+add_library(cppreference_client STATIC
+        src/client/cppreference_client_impl.cpp
+)
+target_sources(cppreference_client PUBLIC FILE_SET CXX_MODULES FILES
+        src/client/cppreference_client.cppm
+        src/client/cppreference_client_retry_budget.cppm
+        src/client/cppreference_client_client.cppm
+)
+# PRIVATE: httplib.h and json.hpp belong to the implementation unit. The archive
+# still cannot carry its own dependency, so the link propagates to the executable
+# either way; only the headers stay where they are.
+target_link_libraries(cppreference_client PRIVATE
+        httplib::httplib
+        nlohmann_json::nlohmann_json
+)
+
 add_executable(cppreference-mcp
         src/main.cpp
-        src/client/client.cpp
-        src/client/client.hpp
-        src/client/retry_budget.hpp
         src/server/server.cpp
         src/server/server.hpp
         src/server/protocol.cpp
         src/server/protocol.hpp
-        src/server/era.hpp
-        src/server/request_context.hpp
         src/server/protocol_response.hpp
         src/server/http_policy.hpp
-        src/server/http_request_headers.hpp
         src/server/http_verdict.hpp
         src/server/http_transport.cpp
         src/server/http_transport.hpp
-        src/config/config.cpp
-        src/config/config.hpp
-        src/config/cache_config.hpp
-        src/config/client_config.hpp
-        src/config/content_config.hpp
-        src/config/server_config.hpp
-        src/config/application_config.hpp
-        src/config/defaults_only.hpp
-        src/config/numeric_setting.hpp
-        src/db/sqlite_error.hpp
-        src/db/statement_guard.hpp
-        src/db/sqlite_db.hpp
-        src/db/sqlite_db.cpp
-        src/cache/cache.cpp
-        src/cache/cache.hpp
-        src/parser/section.hpp
-        src/parser/html_to_md.cpp
-        src/parser/html_to_md.hpp
 )
 
 target_compile_definitions(cppreference-mcp PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 target_link_libraries(cppreference-mcp PRIVATE
         nlohmann_json::nlohmann_json
         httplib::httplib
-        ${SQLITE3_LIBRARIES}
+        cppreference_db
+        cppreference_parser
+        cppreference_protocol
+        cppreference_config
+        cppreference_cache
+        cppreference_client
         thread_pool::thread_pool
-        configuration::configuration
-        html_md
 )
 
 target_include_directories(cppreference-mcp PRIVATE
         ${CMAKE_SOURCE_DIR}/src
         ${cpp-httplib_SOURCE_DIR}
-        ${configuration_SOURCE_DIR}/include
         ${thread_pool_SOURCE_DIR}/include
-        ${html_md_SOURCE_DIR}/include
 )
-if(NOT SQLITE3_LIBRARIES)
-    target_link_libraries(cppreference-mcp PRIVATE sqlite3)
-endif()
 
 # Copy config.json to output directory alongside the binary
 add_custom_command(TARGET cppreference-mcp POST_BUILD
@@ -215,13 +453,17 @@ add_custom_command(TARGET cppreference-mcp POST_BUILD
         "$<TARGET_FILE_DIR:cppreference-mcp>/config.json"
 )
 
-# Clean up FetchContent artifacts leaked into out/
+# Clean up the artifacts thread_pool's own CMakeLists drops next to our binary.
+# It overrides the archive and runtime output directories to
+# ${CMAKE_BINARY_DIR}/../out/<config> — the top-level build directory's parent, so
+# repo out/<config> — and copies its header there in a POST_BUILD step of its own.
+# The libgumbo.a, libhtml_md.a and converter.hpp removals that used to sit here are
+# gone: those archives belong to targets this project defines, so they land in
+# <build>/lib as configured, and nothing has copied converter.hpp since html_md
+# stopped being added as a subdirectory. Verified 2026-11-29 against a clean build.
 add_custom_command(TARGET cppreference-mcp POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:cppreference-mcp>/thread_pool.hpp"
         COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:cppreference-mcp>/libthread_pool.a"
-        COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:cppreference-mcp>/libgumbo.a"
-        COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:cppreference-mcp>/libhtml_md.a"
-        COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:cppreference-mcp>/converter.hpp"
 )
 
 # C++23 features
@@ -231,6 +473,44 @@ target_compile_features(cppreference-mcp PRIVATE cxx_std_23)
 option(BUILD_TESTS "Build unit tests" OFF)
 option(ENABLE_COVERAGE "Instrument tests for code coverage" OFF)
 
+if(ENABLE_COVERAGE AND NOT BUILD_TESTS)
+    message(WARNING
+        "ENABLE_COVERAGE has no effect without BUILD_TESTS: the profile is "
+        "collected by running cppreference-mcp-tests, which only exists in that "
+        "configuration. Reconfigure with -DBUILD_TESTS=ON.")
+endif()
+
+# Coverage instrumentation, in two halves that both have to reach an executable.
+#
+# Clang emits an undefined reference to __llvm_profile_runtime into every object
+# it instruments, and the driver only pulls the runtime in when the flag also
+# appears on the link line. A target compiled with the flag and linked without it
+# fails with "Undefined symbols: ___llvm_profile_runtime" -- measured on this
+# toolchain, not assumed. The two halves are separate entry points because
+# target_link_options is illegal on a STATIC library: the six module archives take
+# the compile side only, and every executable that links them takes both.
+function(cppreference_cover_compile target)
+    if(NOT ENABLE_COVERAGE)
+        return()
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${target} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
+    else()
+        target_compile_options(${target} PRIVATE --coverage -O0 -g)
+    endif()
+endfunction()
+
+function(cppreference_cover_link target)
+    if(NOT ENABLE_COVERAGE)
+        return()
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_link_options(${target} PRIVATE -fprofile-instr-generate -fcoverage-mapping)
+    else()
+        target_link_options(${target} PRIVATE --coverage)
+    endif()
+endfunction()
+
 if(BUILD_TESTS)
     enable_testing()
 
@@ -238,6 +518,7 @@ if(BUILD_TESTS)
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
         GIT_TAG v1.14.0
+        GIT_SHALLOW TRUE
     )
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(googletest)
@@ -257,68 +538,78 @@ if(BUILD_TESTS)
         tests/http_transport_tests.cpp
         tests/cache_tests.cpp
         tests/client_budget_tests.cpp
-        src/parser/html_to_md.cpp
         src/server/protocol.cpp
         src/server/http_transport.cpp
-        src/client/client.cpp
-        src/config/config.cpp
-        src/cache/cache.cpp
-        src/db/sqlite_db.cpp
     )
 
     target_link_libraries(cppreference-mcp-tests PRIVATE
         GTest::gtest_main
         nlohmann_json::nlohmann_json
         httplib::httplib
-        html_md
-        ${SQLITE3_LIBRARIES}
+        cppreference_db
+        cppreference_parser
+        cppreference_protocol
+        cppreference_config
+        cppreference_cache
+        cppreference_client
     )
-    if(NOT SQLITE3_LIBRARIES)
-        target_link_libraries(cppreference-mcp-tests PRIVATE sqlite3)
-    endif()
 
+    # No include directory for the configuration library, for sqlite3, or for
+    # html_md on this target: each is reached through a module or through a link
+    # that keeps its headers to itself. The tests get ${CMAKE_SOURCE_DIR}/src only,
+    # for the seam headers that are still headers.
     target_include_directories(cppreference-mcp-tests PRIVATE
         ${CMAKE_SOURCE_DIR}/src
-        ${html_md_SOURCE_DIR}/include
-        ${configuration_SOURCE_DIR}/include
     )
 
     if(ENABLE_COVERAGE)
-        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            target_compile_options(cppreference-mcp-tests PRIVATE
-                -fprofile-instr-generate -fcoverage-mapping)
-            target_link_options(cppreference-mcp-tests PRIVATE
-                -fprofile-instr-generate -fcoverage-mapping)
-        else()
-            target_compile_options(cppreference-mcp-tests PRIVATE
-                --coverage -O0 -g)
-            target_link_options(cppreference-mcp-tests PRIVATE --coverage)
-        endif()
+        # Every project target, not just the test binary. The layer libraries hold
+        # the code the suite exercises, so instrumenting only the two seam sources
+        # the test target still compiles would report the modules as never executed
+        # and the coverage number would be a quiet lie.
+        foreach(_target IN ITEMS
+            cppreference-mcp
+            cppreference-mcp-tests
+            cppreference_db
+            cppreference_parser
+            cppreference_protocol
+            cppreference_config
+            cppreference_cache
+            cppreference_client)
+            cppreference_cover_compile(${_target})
+        endforeach()
     endif()
+
+    # Every executable that links an instrumented archive needs the runtime, not
+    # just the test binary: a plain `cmake --build` under -DENABLE_COVERAGE=ON must
+    # link, and the firewall target is part of the ctest run.
+    cppreference_cover_link(cppreference-mcp)
+    cppreference_cover_link(cppreference-mcp-tests)
 
     include(GoogleTest)
     gtest_discover_tests(cppreference-mcp-tests)
-endif()
 
-# Fuzz targets (need a toolchain with libFuzzer: -fsanitize=fuzzer)
-option(BUILD_FUZZ_TARGETS "Build libFuzzer harnesses" OFF)
-
-if(BUILD_FUZZ_TARGETS)
-    add_executable(cppreference-mcp-fuzz-protocol
-        tests/fuzz_protocol.cpp
-        src/server/protocol.cpp
+    # The firewall check. This target gets module links and no include directories
+    # at all, so it sees the interfaces and nothing behind them: it cannot reach
+    # sqlite3.h, converter.hpp, cpp-httplib, nlohmann/json.hpp or a project header,
+    # and it still compiles and runs. That is the guarantee — the interfaces are
+    # self-sufficient and need no third-party type completed at an import site. A
+    # bare pointer to a forward-declarable C type is NOT caught: planting sqlite3*
+    # in the exported SqliteDb interface left this target building, because clang
+    # carries the forward declaration in the module file. See AGENTS.md, *Modules*.
+    add_executable(cppreference-mcp-firewall
+        tests/module_firewall.cpp
     )
-
-    target_link_libraries(cppreference-mcp-fuzz-protocol PRIVATE
-        nlohmann_json::nlohmann_json
+    target_link_libraries(cppreference-mcp-firewall PRIVATE
+        cppreference_db
+        cppreference_parser
+        cppreference_protocol
+        cppreference_config
+        cppreference_cache
+        cppreference_client
     )
-
-    target_include_directories(cppreference-mcp-fuzz-protocol PRIVATE
-        ${CMAKE_SOURCE_DIR}/src
-    )
-
-    target_compile_options(cppreference-mcp-fuzz-protocol PRIVATE
-        -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
-    target_link_options(cppreference-mcp-fuzz-protocol PRIVATE
-        -fsanitize=fuzzer,address,undefined)
+    # It links all six instrumented archives, so it needs the profile runtime too,
+    # or `cmake --build` under coverage fails before ctest can run it.
+    cppreference_cover_link(cppreference-mcp-firewall)
+    add_test(NAME module_firewall COMMAND cppreference-mcp-firewall)
 endif()

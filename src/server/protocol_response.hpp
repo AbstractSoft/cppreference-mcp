@@ -1,9 +1,9 @@
 #ifndef CPPREFERENCE_PROTOCOL_RESPONSE_HPP
 #define CPPREFERENCE_PROTOCOL_RESPONSE_HPP
 
-#include <nlohmann/json.hpp>
+import cppreference.protocol;
 
-#include "era.hpp"
+#include <nlohmann/json.hpp>
 
 namespace cppreference::server
 {

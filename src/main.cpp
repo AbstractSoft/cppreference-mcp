@@ -1,5 +1,6 @@
+import cppreference.config;
+
 #include "server/server.hpp"
-#include "config/config.hpp"
 #include <filesystem>
 #include <iostream>
 

@@ -1,5 +1,9 @@
 #include "protocol.hpp"
 
+// The dispatcher names Era and RequestContext in its own signatures, so it imports
+// the module itself rather than relying on protocol.hpp having done so.
+import cppreference.protocol;
+
 #include <format>
 #include <string_view>
 #include <utility>

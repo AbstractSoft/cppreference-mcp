@@ -11,6 +11,29 @@ Release: replace `cmake-build-debug` with `cmake-build-release`.
 
 Run: `out/Debug/cppreference-mcp` (binary + `config.json` copied alongside).
 
+The build needs upstream LLVM, not Apple clang: the `configuration` dependency is
+built on named modules and a consumer must compile them with the same toolchain
+that produced them. `CMakeLists.txt` selects `/opt/homebrew/opt/llvm` before
+`project()` when the compiler it would otherwise use is an Apple one, and prints
+which compiler it chose. `brew install llvm` provides it. A build directory
+already configured with Apple clang cannot be switched in place — delete the
+directory and configure again; the configure step says so rather than letting a
+module syntax error surface later. Pass `-DCPPREFERENCE_PREFER_LLVM=OFF` to opt
+out of the selection.
+
+`libconfiguration.2.dylib` is built into the same `out/<config>/` directory as the
+binary, and the binary finds it through its build-tree rpath.
+
+Two build directories, no more: `cmake-build-debug` and `cmake-build-release`. The
+opt-in extras (`-DBUILD_TESTS=ON`, `-DENABLE_COVERAGE=ON`) are switches on the
+Debug directory, not separate directories of their own.
+
+`out/<Debug|Release>` is shared by every build directory of that type, so it is
+not cleared when a build directory is deleted or reconfigured with a different
+dependency version. When the configuration dependency moves, delete
+`out/<type>` alongside the build directory: a binary left behind from the old tree
+loads the new dylib and dies at start-up on a missing module symbol.
+
 ## Tests
 
 ```bash
@@ -23,98 +46,256 @@ Suites: `ParserTest` (markdown conversion), `ProtocolTest` + `EraTest` +
 `HttpStatus` + `VersionLists` (MCP protocol), `HttpPolicy`/`HttpTransport`
 (transport admission and status wiring), `Cache`/`SqliteDb` (storage
 round-trips), `RetryBudget` (retry deadlines), `ConfigTest`/`ConfigTypes`
-(validation).
+(validation), and `module_firewall` (a separate target, not gtest: it imports every
+module with no include directories and uses them, so a third-party type in an
+interface fails the build). Test files import the modules they name instead of
+including their headers, and link the layer libraries rather than recompiling their
+sources.
 
-Fuzz target for the request boundary (`tests/fuzz_protocol.cpp`):
+The same rule covers the IDE tools: run the Homebrew pair,
+`/opt/homebrew/opt/llvm/bin/clang-tidy` and `.../clangd`. A bundled clangd
+substitutes its own `-resource-dir` for the compiler named in the compile
+database, so the builtin headers of that compiler go missing — `'stdarg.h' file
+not found`, `unknown type name '__uint32_t'` — and every file fails to parse,
+the module importers first among them.
 
-```bash
-cmake -S . -B cmake-build-fuzz -G Ninja -DBUILD_FUZZ_TARGETS=ON \
-    -DCMAKE_C_COMPILER=/opt/homebrew/opt/llvm/bin/clang \
-    -DCMAKE_CXX_COMPILER=/opt/homebrew/opt/llvm/bin/clang++
-cmake --build cmake-build-fuzz --target cppreference-mcp-fuzz-protocol
-./out/Debug/cppreference-mcp-fuzz-protocol -max_total_time=90 tests/fuzz_corpus
-```
-
-AppleClang has the `fuzzer/FuzzedDataProvider.h` header but not the
-`libclang_rt.fuzzer_osx.a` runtime, so the fuzz target must be configured
-with Homebrew LLVM clang. Plain `clang-tidy` from the CLion toolchain also
-fails to find its builtin headers here; use `/opt/homebrew/opt/llvm/bin/clang-tidy`.
-
-Coverage (Clang):
+Coverage (Clang). Every project target is instrumented, not just the test
+binary: the code the suite exercises lives in the module libraries, and
+instrumenting only the test target reports them as never executed. Every
+executable that links an instrumented archive also gets the flag on its link
+line, because clang emits an undefined `__llvm_profile_runtime` into each
+instrumented object and only the driver pulls the runtime in — a plain
+`cmake --build` must link, not just `--target cppreference-mcp-tests`.
+`-DENABLE_COVERAGE=ON` without `-DBUILD_TESTS=ON` now warns rather than
+silently doing nothing, since the profile is collected by the test binary.
 
 ```bash
 cmake -S . -B cmake-build-debug -DBUILD_TESTS=ON -DENABLE_COVERAGE=ON
 cmake --build cmake-build-debug --target cppreference-mcp-tests
 cd out/Debug
 LLVM_PROFILE_FILE=cppreference.profraw ./cppreference-mcp-tests
-xcrun llvm-profdata merge -sparse cppreference.profraw \
+/opt/homebrew/opt/llvm/bin/llvm-profdata merge -sparse cppreference.profraw \
     -o cppreference.profdata
-xcrun llvm-cov report ./cppreference-mcp-tests \
+/opt/homebrew/opt/llvm/bin/llvm-cov report ./cppreference-mcp-tests \
     -instr-profile=cppreference.profdata \
-    ../../src/server/protocol.cpp ../../src/parser/html_to_md.cpp
+    ../../src/server/protocol.cpp ../../src/db/cppreference_db_impl.cpp
 ```
+
+The two LLVM tools are the Homebrew ones, not `xcrun`. The profile comes from
+the Homebrew clang that builds this project, and Apple's `llvm-profdata` is
+older than that format: it stops with `raw profile version mismatch: Profile
+uses raw profile format version = 11; expected version = 10` and no report is
+produced. Verified 2026-11-29 against the current toolchain.
+
+Sanitizers. `-DENABLE_SANITIZERS=ON` builds with ASan and UBSan, but on this
+platform LeakSanitizer is **off by default**, so a leak-free run needs it
+asked for:
+
+```bash
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir cmake-build-debug
+```
+
+Without that variable a 64-byte `new int[64]` left reachable exits 0 under
+`-fsanitize=address` — checked, not assumed — so the leak claim in *Handle
+lifecycle* below only holds when LSan is explicitly enabled.
 
 ## Architecture
 
+Every layer is a named module except the JSON seam inside `server/`, described in
+*Modules* below. Module files are named `cppreference_<module>[_<partition>]`,
+so a partition sits beside its primary interface.
+
 ```text
 src/
-├── main.cpp                  — entry point, config path resolution, defaults-only
-│                               fallback when no config.json exists
-├── client/
-│   ├── client.cpp/hpp        — cppreference.com HTTP client
-│   │                          search(), get_page_html(), get_page_content() (unused)
-│   └── retry_budget.hpp       — RetryBudget, request_budget_timeouts,
-│                                caller_wait_timeouts, fits_before_deadline()
+├── main.cpp                — entry point, config path resolution, the
+│                             defaults-only fallback when no config.json exists
+├── client/                 — module cppreference.client (static library)
+│   ├── cppreference_client.cppm
+│   │                             primary interface, re-exports both partitions
+│   ├── cppreference_client_client.cppm
+│   │                             Client: search(), get_page_html(),
+│   │                             get_page_content() (unused); the httplib
+│   │                             client and its mutex hide in Client::impl
+│   ├── cppreference_client_retry_budget.cppm
+│   │                             RetryBudget, request_budget_timeouts,
+│   │                             caller_wait_timeouts, fits_before_deadline()
+│   └── cppreference_client_impl.cpp
+│                             the only unit that includes httplib.h
 ├── server/
-│   ├── protocol.cpp/hpp      — dual-era MCP dispatch and validation
-│   ├── era.hpp               — Era: Modern | Legacy | Unknown
-│   ├── request_context.hpp   — RequestContext: mirrored streamable-HTTP headers
-│   ├── protocol_response.hpp — ProtocolResponse: body + the era it was served under
-│   ├── http_policy.hpp       — transport admission rules (free functions only)
-│   ├── http_request_headers.hpp — RequestHeaders: what the rules inspect
-│   ├── http_verdict.hpp      — Verdict + the statuses/JSON-RPC code it can carry
-│   ├── http_transport.cpp/hpp — one JSON-RPC request over HTTP, status by era
-│   ├── server.cpp/hpp        — listener, tool execution, cache and parser wiring
-│   └── (protocol.hpp also holds the protocol constants: tool_name,
-│       mcp_protocol_version, legacy_protocol_versions, meta_* keys, error_* codes)
-├── parser/
-│   ├── html_to_md.cpp/hpp    — convert_html_to_markdown(): fix_urls(),
-│   │                          fix_mathjax(), fix_cpp_spacing(), noise filtering
-│   └── section.hpp           — Section: one markdown section and its noise flag
-├── config/
-│   ├── config.cpp/hpp        — load, seed defaults, validate; Config, and the
-│   │                          defaults table + apply_defaults()/apply_ranges()
-│   ├── cache_config.hpp      — CacheConfig
-│   ├── client_config.hpp     — ClientConfig
-│   ├── content_config.hpp    — ContentConfig
-│   ├── server_config.hpp     — ServerConfig
-│   ├── application_config.hpp — ApplicationConfig: the four sections
-│   ├── defaults_only.hpp     — DefaultsOnly tag type
-│   └── numeric_setting.hpp   — NumericSetting: key + default + range, one record
-├── cache/
-│   └── cache.cpp/hpp         — TTL cache wrapper: get() query, put() command
-└── db/
-    ├── sqlite_db.cpp/hpp     — WAL SQLite handle; queries get/size_bytes/row_count,
-    │                          commands put/evict_expired/evict_oldest
-    ├── sqlite_error.hpp      — SqliteError: operation, sqlite code, sqlite3 text
-    └── statement_guard.hpp   — detail::StatementGuard: reset and unbind on exit
+│   ├── module cppreference.protocol (static library) — the JSON-free vocabulary
+│   │   ├── cppreference_protocol.cppm        — primary interface
+│   │   ├── cppreference_protocol_era.cppm    — Era: Modern | Legacy | Unknown
+│   │   ├── cppreference_protocol_request_context.cppm
+│   │   │                             RequestContext: mirrored streamable-HTTP
+│   │   │                             headers
+│   │   ├── cppreference_protocol_request_headers.cppm
+│   │   │                             RequestHeaders: the facts the admission
+│   │   │                             rules inspect
+│   │   └── cppreference_protocol_impl.cpp    — empty; see Modules
+│   ├── protocol.cpp/hpp      — dual-era MCP dispatch and validation   (seam)
+│   ├── protocol_response.hpp — ProtocolResponse: body + era served under (seam)
+│   ├── http_policy.hpp       — transport admission rules, free functions (seam)
+│   ├── http_verdict.hpp      — Verdict + the statuses/JSON-RPC code    (seam)
+│   ├── http_transport.cpp/hpp — one JSON-RPC request over HTTP          (seam)
+│   └── server.cpp/hpp        — listener, tool execution, wiring of the rest
+├── parser/                   — module cppreference.parser (static library)
+│   ├── cppreference_parser.cppm
+│   │                             primary interface
+│   ├── cppreference_parser_html_to_md.cppm
+│   │                             convert_html_to_markdown(); the fix_* passes
+│   │                             are exported for the suite
+│   ├── cppreference_parser_section.cppm
+│   │                             Section: one markdown section + noise flag
+│   └── cppreference_parser_impl.cpp
+│                             the only unit that includes converter.hpp
+├── config/                   — module cppreference.config (static library)
+│   ├── cppreference_config.cppm
+│   │                             primary; imports :numeric_setting without
+│   │                             re-exporting it
+│   ├── cppreference_config_config.cppm
+│   │                             Config: the two constructions, four accessors
+│   ├── cppreference_config_cache_config.cppm      — CacheConfig
+│   ├── cppreference_config_client_config.cppm     — ClientConfig
+│   ├── cppreference_config_content_config.cppm    — ContentConfig
+│   ├── cppreference_config_server_config.cppm     — ServerConfig
+│   ├── cppreference_config_application_config.cppm
+│   │                             ApplicationConfig: the four sections
+│   ├── cppreference_config_defaults_only.cppm
+│   │                             DefaultsOnly tag type
+│   ├── cppreference_config_numeric_setting.cppm
+│   │                             NumericSetting: key + default + range
+│   └── cppreference_config_impl.cpp
+│                             defaults table, apply_defaults(), apply_ranges(),
+│                             the load and validate
+├── cache/                    — module cppreference.cache (static library)
+│   ├── cppreference_cache.cppm
+│   │                             Cache: get() query, put() command; one type,
+│   │                             so the primary holds it with no partitions
+│   └── cppreference_cache_impl.cpp
+│                             ~Cache() lives here, where SqliteDb is complete
+└── db/                       — module cppreference.db (static library)
+    ├── cppreference_db.cppm
+    │                             primary; imports :statement_guard without
+    │                             re-exporting it
+    ├── cppreference_db_sqlite_db.cppm
+    │                             SqliteDb: queries get/size_bytes/row_count,
+    │                             commands put/evict_expired/evict_oldest, every
+    │                             sqlite pointer behind impl
+    ├── cppreference_db_sqlite_error.cppm
+    │                             SqliteError: operation, code, sqlite text
+    ├── cppreference_db_statement_guard.cppm
+    │                             detail::StatementGuard, module-internal
+    └── cppreference_db_impl.cpp
+                              the only unit that includes sqlite3.h
 ```
 
-One struct or class per header, named for the type. Types that used to share a
+One type per partition or header, named for the type. Types that used to share a
 header with their users (`Era`, `RequestContext`, `ProtocolResponse`, `Verdict`,
 `RequestHeaders`, the five config sections, `Section`, `SqliteError`,
-`StatementGuard`, `RetryBudget`) are now their own files, each of which compiles
-on its own.
+`StatementGuard`, `RetryBudget`) are each a file of their own, and each still
+compiles on its own. Two qualifiers: the config section partitions import the
+`configuration` module, because describing a binding means naming that library's
+field descriptor; and any partition whose interface names a third-party type
+compiles only with that dependency built.
 
-Three deliberate exceptions: `Preparation` stays a local struct inside
-`SqliteDb::init()`, because nothing outside that function can name it;
-`ToolCallHandler` is a `using` alias for the callback `Protocol`'s constructor
-takes, so it stays in `protocol.hpp`; and `protocol.hpp` keeps the protocol
-constants (versions, `_meta` keys, error codes) beside `Protocol`, since they are
-values rather than types.
+Four deliberate exceptions to the shape above: `Preparation` stays a local struct
+inside `SqliteDb::impl::init()`, because nothing outside that function can name
+it; `ToolCallHandler` is a `using` alias for the callback `Protocol`'s
+constructor takes, so it stays in `protocol.hpp`; `protocol.hpp` keeps the
+protocol constants (versions, `_meta` keys, error codes) beside `Protocol`,
+since they are values rather than types; and `cppreference_protocol_impl.cpp` is
+an empty implementation unit, present only because a target needs a source
+outside the module file set.
 
 Namespaces match folder structure: `cppreference::client`,
-`cppreference::server`, etc.
+`cppreference::server`, etc. The module name follows the folder, not the
+namespace: `Era` is in `cppreference.protocol` and still named
+`cppreference::server::Era`.
+
+## Modules
+
+`cppreference.db`, `cppreference.parser`, `cppreference.protocol`,
+`cppreference.config`, `cppreference.cache` and `cppreference.client` are named
+modules. Each is a static library target: a module's partitions must share one
+target, and one target cannot hold two modules where one imports the other, so
+the layer is the unit of both packaging and build order.
+
+- **No third-party type crosses an interface.** A module cannot export an entity
+  its importer cannot see, and `sqlite3_stmt*`, `httplib::Client` and
+  `nlohmann::json` are all owned by their headers. `SqliteDb` and `Client`
+  therefore hold a `struct impl` by `unique_ptr`, with the destructor declared in
+  the interface and defaulted in the implementation unit — the one thing a
+  `unique_ptr` to an incomplete type insists on. `Cache` declares its destructor
+  the same way for a smaller reason: its `unique_ptr<db::SqliteDb>` points at a
+  type importers receive complete, so an inline defaulted destructor would compile
+  at their destruction sites too — checked by flipping it and building a consumer
+  that imports only `cppreference.cache`. Out of line, the pimpl is destroyed by
+  one compiled sequence instead of one instantiated into every importer.
+- **A global module fragment belongs to one unit, only.** An implementation unit
+  does not inherit the includes its interface wrote in its own GMF, so
+  `std::string_view` in a method signature has to be included where the
+  definition is, even though the interface above it already included it. Every
+  unit converted from a `.cpp` that used to lean on the header it included hit
+  this; clang names the fix exactly (`missing '#include <__fwd/string_view.h>'`),
+  and each implementation unit now lists what its own signatures use.
+- **Internal helpers keep internal linkage, and it is not decoration.** A
+  non-exported entity at namespace scope in a module still has module linkage, so
+  it emits a symbol: `SqliteDb::get` appears in `nm` as a `T` carrying the
+  module's `W` markers. The helpers that belong to no interface — the
+  `fail`/`check`/`bind_*` family and its neighbours in `db`, `cache`, `client`
+  and `config` — sit in an unnamed namespace inside the layer namespace and show
+  up as a lowercase `t` instead, while `parser` gets the same effect from `static`
+  at namespace scope. Removing either spelling as redundant would put every
+  internal helper into the object's symbol table, so both stay. Measured
+  2026-11-30 with `nm cmake-build-debug/lib/libcppreference_db.a` and
+  `.../libcppreference_parser.a`.
+- **A partition the primary imports without re-exporting keeps a type
+  module-internal while leaving it its own file.** `:statement_guard` (it names
+  `sqlite3_stmt*`) and `:numeric_setting` (the loader's row type) are both that.
+  It has to be an *interface* partition, for a dull reason: only an interface
+  partition may carry `export`, and CMake (policy CMP0211) forbids listing one
+  file both in `add_library()` and in the `CXX_MODULES` file set.
+- **The firewall is a build step, not a paragraph.** `tests/module_firewall.cpp`
+  imports all six modules with no include directories at all — no `src/`, no
+  `sqlite3.h`, no `converter.hpp`, no `httplib.h`, no `json.hpp` — and then uses
+  them: rows in and out of the store, a page converted, defaults read from a
+  `Config`, a `Client` constructed. It runs as the `module_firewall` ctest case.
+- **What that check proves, and what it does not** — measured, not assumed.
+  It proves the interfaces are self-sufficient: no consumer needs a third-party
+  include path, and no third-party type needs to be *complete* at an import site.
+  It does not prove that no third-party type is ever nameable there. Planting
+  `sqlite3* raw_handle() const;` in the exported `:sqlite_db` partition left both
+  the library and the firewall building (2026-11-29): clang records a forward
+  declaration for a global-module type in the BMI, so a bare pointer slips
+  through. A by-value member, a base class, or an inline body touching the type
+  would not. Closing the pointer case needs a textual guard over the interface
+  files, which is a lint rather than a compile check and is not in place.
+  Nor does it prove a partition is unreachable: not re-exporting `:statement_guard`
+  hides the name from `import cppreference.db;`, but a consumer may still write
+  `import cppreference.db:statement_guard;` and get the class. That class is only
+  usable with `sqlite3.h` in hand, so the boundary holds in practice rather than
+  by inaccessibility — the distinction matters when read as a security property.
+- **Headers on the seam import.** `server.hpp`, `protocol.hpp`,
+  `protocol_response.hpp` and `http_policy.hpp` are still headers and each writes
+  an `import` for the modules it names, because a header cannot forward-declare
+  across a module boundary and `Server` holds `Config`, `Client` and `Cache` by
+  value. That is the same pattern the config section types use for the
+  dependency, and it needs the providing library linked by every target that
+  includes those headers.
+- **The seam is JSON, and it is deliberate.** `Protocol`, `ProtocolResponse`,
+  `Verdict` and the transport each carry a `nlohmann::json` through a signature.
+  They stay header-based until a firewall over the JSON is designed the way the
+  dependency designed `json_view` and `json_writer`; `cppreference.protocol` is
+  the part of that layer that needed no JSON, and the module is where the rest
+  lands.
+- **Import what you name.** A translation unit that names `db::SqliteDb` imports
+  `cppreference.db` itself rather than relying on a header it includes to do it.
+  `tests/cache_tests.cpp` is the clearest case: it imports both layers it
+  touches and includes `sqlite3.h` on its own, because its fixtures build stores
+  by hand and the module deliberately no longer hands that header out.
+- **IDE tools must match the compiler.** See *Build*: named modules need upstream
+  LLVM, and clangd/clang-tidy must be the same toolchain that produced the `.pcm`
+  files, or they fail on builtin headers before they ever reach an import.
 
 ## MCP Protocol
 
@@ -181,9 +362,10 @@ evidence.
 
 ## Threading
 
-- **HTTP client**: `std::mutex` protects the shared `httplib::Client`
-  during `Get()` calls. The client is a `unique_ptr` created once in the
-  constructor.
+- **HTTP client**: a `std::mutex` protects the shared `httplib::Client`
+  during `Get()` calls. Both now live in `Client::impl`, behind the module
+  interface rather than in it, and the client is a `unique_ptr` created once — in
+  `impl`'s constructor, from the base url and timeout the interface still holds.
 - **Cache**: its two operations — the `get()` query and the `put()` command — are
   `const` and take the same `mutable std::mutex`. `get()` takes the lock once,
   covering the periodic TTL sweep and the read together; taking it twice left a
@@ -225,7 +407,10 @@ evidence.
 - Converts: headings, paragraphs, lists, links, images, code blocks,
   blockquotes, tables.
 - Custom tag handlers via `setTagHandler()`.
-- Built as `libhtml_md.a` static library, linked to cppreference-mcp.
+- Built as `libhtml_md.a`, linked PRIVATE by `cppreference_parser`: the converter
+  header belongs to that module's implementation unit, so the executable inherits
+  the link but never the include directory. `gumbo` is private to `html_md` the
+  same way.
 
 ### gumbo-parser (FetchContent)
 
@@ -237,7 +422,7 @@ evidence.
   globs `src/*.c` into a `gumbo` static library (`C_STANDARD 99`).
 - Handles HTML5 parsing with proper DOM tree construction.
 
-### Post-Processing (html_to_md.cpp)
+### Post-Processing (cppreference_parser_impl.cpp)
 
 - `fix_urls()` — rewrites `(/` relative URLs to full
   `https://www.cppreference.com` URLs.
@@ -301,7 +486,14 @@ Fetched at configure time via CMake FetchContent:
 - `nlohmann/json` v3.11.3 (JSON)
 - `yhirose/cpp-httplib` v0.16.0 (HTTP client, SSL-enabled)
 - `AbstractSoft/thread_pool` (async task queue)
-- `AbstractSoft/configuration` (JSON config loading, header-only)
+- `AbstractSoft/configuration` v2.0.4, pinned by tag (JSON config loading) — a
+  compiled, module-based library since its 2.0 migration. Not header-only any
+  more: it builds as `libconfiguration.<major>.dylib`, a consumer writes `import
+  configuration;` and links the library, and nlohmann stays a private dependency
+  inside it, so importing the module puts no JSON header on a consumer's include
+  path and instantiates no JSON template there. The version is read from the
+  fetched `project()` line, so the artifact name follows the pin without a second
+  edit here. See *Configuration* for the target wiring.
 - `AbstractSoft/html_md` (HTML-to-markdown converter, Apache 2.0)
 - `gumbo-parser` 0.13.2 (HTML5 parser, Apache 2.0) — fetched directly,
   not through html_md's own declaration
@@ -347,36 +539,91 @@ location falls back.
 }
 ```
 
-- Default values live in `config.cpp`, not on the `*Config` structs in
-  `config.hpp`. Each validated numeric setting is one row of
+- Default values live in `cppreference_config_impl.cpp`, not on the section
+  structs in their partitions. Each validated numeric setting is one row of
   `numeric_settings` — key path, default, lower bound, upper bound — and the
   four defaults nothing validates sit in the block below it. Seeding
   (`apply_defaults()`) and bounds checking (`apply_ranges()`) both loop over
   that table, so a value, its range and its error text cannot drift apart and
   adding a setting is one row plus one struct field.
 - `apply_defaults()` writes the defaults into the loaded document for any key
-  the file left out (`set_if_absent()`), and only then does the reflectable
-  read run: the file wins wherever it speaks and the struct fields never stand
-  in for a default. This is not decoration — `Reflectable::from_json` leaves
-  an absent key at whatever the object already holds, so without the seeding an
-  omitted key would fall back to zero or empty.
+  the file left out (`set_if_absent()`), and only then does the bound read run:
+  the file wins wherever it speaks and the struct fields never stand in for a
+  default. This is not decoration — a read binds into a value-initialised struct,
+  so an absent key keeps zero, false or empty, and without the seeding an omitted
+  key would fall back to that instead of the default.
 - `every_default_within_its_range()` is a `consteval` walk of the table behind
   a `static_assert`: a default outside its own bounds is a build error, not a
   startup failure no config file could write away.
 - Every validated value must be positive; the bounds are `size_t` and each
-  field has a lower and an upper limit (`config.cpp`, `require_range()`):
+  field has a lower and an upper limit (`require_range()`, in the config
+  implementation unit):
   `default_ttl_seconds` 1..86400, `max_size_mb` 1..1024,
   `timeout_seconds` 1..3600, `rate_limit_retry_delay_ms` 1..60000,
   `max_retries` 1..10, `thread_pool_size` 1..256, `http_port` 1024..65535.
   The floor of 1 means retries cannot be disabled from configuration.
-- An upper bound is mandatory on every `size_t` field: nlohmann turns a
-  negative JSON number into a huge unsigned value instead of rejecting it,
-  so a lower-bound-only check would accept it.
+- An upper bound is mandatory on every `size_t` field. A negative number no
+  longer needs it: since 2.0.2 the library checks that a value fits the target
+  integer type before it converts, so `-5` into a `size_t` is refused on the read
+  where it once wrapped to a huge value and was caught by the upper bound. That
+  bound is still the only thing standing between a file and a TTL of a hundred
+  years, so every row keeps both ends.
 - `http_port` carries JSON-RPC over POST `/` and must be 1024..65535. The
   stdio transport has been removed: port 0, which used to select it, is
   rejected, and `Server::run()` is HTTP-only.
 - `dump_files` → saves parsed `.md` and raw `.html` to the `files/`
   directory
+
+### The configuration dependency
+
+The library is a named module, so the sources use it the way any module consumer
+does. There is no `#include "configuration.hpp"` in this project any more.
+
+- The config implementation unit writes `import configuration;` and works with
+  `configuration::configuration` — the class name lost its capital in the 2.0
+  rename. Reads go through `get<T>(key)`, absence is tested with `has(key)`, and
+  defaults are seeded with `set(key, value)`, which creates the intermediate
+  objects a dotted key needs.
+- Read and write are two constraints since 2.0.3, `readable` and `storable`, not
+  one. That split is what lets `set_if_absent()` hand the library a `const char*`
+  default — text that can be copied into the document but has nothing to read
+  back into — while every `get<size_t>()` and `get<CacheConfig>()` sits on the
+  readable side. A character type is neither: `set("k", 'c')` used to store 97,
+  and now a `char` field is refused at the call site.
+- A key is a dot-separated path whose segments must all be non-empty, since 2.0.3:
+  `"cache."`, `".cache"` and `"cache..ttl"` throw where they once read the parent
+  or wrote an empty member. The `numeric_settings` table is the only place this
+  project writes key paths, so that check is what catches a mistyped row at
+  startup rather than a default that silently never lands.
+- Each section partition imports the module too, because `fields()` names
+  `configuration::field{.name = ..., .ptr = ...}`. That descriptor is the one part
+  of the interface a binding consumer cannot avoid. The `Reflectable<T>` base is
+  gone: a type is bindable when it has `fields()`, and nothing else.
+- Failure is `configuration::error`, which derives from `std::runtime_error`, so
+  `main`'s existing handler and the tests' `catch (const std::runtime_error&)`
+  still cover it. Its messages chain the key and the field and spell `field` in
+  lowercase, which is what `ConfigTest` matches on:
+  `key 'cache': field 'enabled': configuration: expected a boolean, found null`.
+- `nlohmann::json` no longer appears in the module interface at all. The library
+  reads and writes JSON through opaque handles compiled once into the shared
+  library, so the config module could not name a JSON type even if it tried. This
+  project still fetches nlohmann for itself: the protocol, server, transport and
+  client sources name `nlohmann::json` in their own declarations.
+- The upstream `CMakeLists.txt` is not processed. It would define a second
+  `create_output_dir` target (thread_pool defines one), fetch a second GoogleTest,
+  and drop the dylib in its own `out/` tree. `SOURCE_SUBDIR no-cmake` stops
+  `FetchContent_MakeAvailable()` after the download, and this project compiles the
+  fetched sources into its own `configuration` target — the pattern already used
+  for gumbo and html_md. The `.cppm` files are collected by a glob and go in
+  through the `CXX_MODULES` file set, so a new partition upstream needs no change
+  here; `configuration_impl.cpp`, the one unit that includes `json.hpp`, is the
+  only source named in `add_library()`.
+- Because the dependency is compiled, the config layer links it:
+  `cppreference_config` links `configuration::configuration` `PUBLIC`, because its
+  section partitions name `configuration::field` in their `fields()` bodies. An
+  executable links `cppreference_config`, not the dylib itself: `cppreference-mcp`
+  and `cppreference-mcp-tests` both do, and neither names
+  `configuration::configuration` on its own link line.
 
 ## SQLite Schema
 
@@ -401,12 +648,14 @@ Two rules keep the SQLite layer honest, both of them learned the hard way:
   every read return nothing: `get()` always missed and eviction never saw the
   cache grow. `read_counter()` and the statement guard exist so no call has to
   remember the order.
-- **A throw from `init()` releases what it opened.** A constructor that throws
+- **A throw from `impl::init()` releases what it opened.** A constructor that throws
   never runs its destructor, and `sqlite3_open_v2` can hand back an allocated
   handle even while reporting failure. Without the release, each failed
   constructor leaked roughly 170 KB: 5 000 failures reached 850 MB of resident
   memory, and LeakSanitizer counted 36.7 MB of indirect leakage in 300 objects.
-  With it, the loop is flat at 3 MB and the sanitizer is silent.
+  With it, the loop is flat at 3 MB and the sanitizer is silent. Those numbers were
+  taken with LSan on, which it is not by default on this platform — see
+  *Build* for the `ASAN_OPTIONS=detect_leaks=1` run that reproduces the check.
 
 ### Command Query Separation
 
@@ -488,5 +737,17 @@ and is fixed; the async-signal-safety defect was not.
 - Dependencies use `FetchContent_MakeAvailable()` only; the deprecated
   `FetchContent_Populate()` (policy `CMP0169`) is not called anywhere
 - clangd LSP configured via `opencode.json` with `--clang-tidy`
-- `compile_commands.json` present (generated by CMake)
+- `compile_commands.json` at the repo root is a symlink to
+  `cmake-build-debug/compile_commands.json`, so clangd and clang-tidy find the
+  database CMake generates instead of an old copy. It must stay untracked: a
+  committed copy goes stale and points the IDE at another project's compiler.
+- clangd reports two `no matching function for call to 'fail'` errors in
+  `src/db/cppreference_db_impl.cpp` that nothing else does. Measured 2026-11-30:
+  `clang++ -fsyntax-only` with the file's own compile command is clean, clang-tidy
+  is clean, a translation unit outside any module with the identical
+  `std::format(...)` → `std::string_view` call is clean under the same clangd,
+  spelling `std::string_view{...}` explicitly fails the same way rather than
+  fixing it, and regenerating the module's `.pcm` files does not change it. It is
+  a clangd limitation in module mode on that one conversion, not a defect in the
+  file, which is why the workaround tried earlier was reverted.
 - Build artifacts live in `out/<Debug|Release>/` (gitignored)

@@ -1,9 +1,10 @@
-#ifndef CPPREFERENCE_SQLITE_ERROR_HPP
-#define CPPREFERENCE_SQLITE_ERROR_HPP
+module;
 
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+export module cppreference.db:sqlite_error;
 
 namespace cppreference::db
 {
@@ -15,7 +16,12 @@ namespace cppreference::db
     // answers with std::nullopt, because "nothing stored" is a result and not a
     // failure; conflating the two would leave a caller unable to tell a cache
     // miss from a broken store.
-    class SqliteError : public std::runtime_error
+    //
+    // The result code is a plain int, not an sqlite3 type: this partition is part
+    // of the module interface, and an interface cannot name a type that only the
+    // C library knows. Callers compare it against the SQLITE_ constants they get
+    // from sqlite3.h themselves, if they look at all.
+    export class SqliteError : public std::runtime_error
     {
     public:
         SqliteError(std::string_view operation, int code, std::string_view detail);
@@ -31,5 +37,3 @@ namespace cppreference::db
         int code_;
     };
 } // namespace cppreference::db
-
-#endif // CPPREFERENCE_SQLITE_ERROR_HPP

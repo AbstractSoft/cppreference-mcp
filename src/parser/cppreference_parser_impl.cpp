@@ -1,16 +1,24 @@
-#include "html_to_md.hpp"
+// Module implementation unit for cppreference.parser.
+//
+// converter.hpp — html_md, and gumbo behind it — is included here and nowhere else
+// in the layer. The module interface names std::string and nothing from either
+// library, so a consumer of the parser compiles with neither on its include path
+// and instantiates none of their templates.
 
-#include "section.hpp"
+module;
+
+#include "converter.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstring>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
 
-#include "converter.hpp"
+module cppreference.parser;
 
 namespace cppreference::parser
 {

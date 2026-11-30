@@ -1,8 +1,9 @@
-#ifndef CPPREFERENCE_NUMERIC_SETTING_HPP
-#define CPPREFERENCE_NUMERIC_SETTING_HPP
+module;
 
 #include <cstddef>
 #include <string_view>
+
+export module cppreference.config:numeric_setting;
 
 namespace cppreference::config
 {
@@ -16,10 +17,17 @@ namespace cppreference::config
     //
     // Bounds are size_t to match the config fields: comparing a signed field
     // against an unsigned bound would convert the field and let an out-of-range
-    // value through. Upper bounds are not optional either: nlohmann turns a
-    // negative JSON number into a huge size_t instead of rejecting it, so a row
-    // with a lower bound only would silently accept a negative setting.
-    struct NumericSetting
+    // value through. Upper bounds are not optional either, and not only because
+    // they are the only thing standing between a file and a TTL of a hundred
+    // years. They used to be the sole defence against a negative number too: the
+    // library read it as a signed integer and cast it into the unsigned field, so
+    // -5 arrived as a huge size_t. It checks the fit against the target type now,
+    // so a negative is refused on the read -- a lower-bound-only row would still
+    // accept every oversized positive.
+    //
+    // A partition the primary imports without re-exporting: the row type belongs
+    // to the loader's table, not to what a caller of Config can name.
+    export struct NumericSetting
     {
         std::string_view key;
         size_t default_value;
@@ -27,5 +35,3 @@ namespace cppreference::config
         size_t max_value;
     };
 } // namespace cppreference::config
-
-#endif // CPPREFERENCE_NUMERIC_SETTING_HPP

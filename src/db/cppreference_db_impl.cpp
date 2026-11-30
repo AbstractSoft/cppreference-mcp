@@ -1,10 +1,29 @@
-#include "sqlite_db.hpp"
+// Module implementation unit for cppreference.db.
+//
+// This is the one translation unit in the layer that includes sqlite3.h. The
+// handle and the prepared statements are members of SqliteDb::impl, defined here,
+// so no sqlite type reaches the module interface -- an importer of
+// cppreference.db compiles without the C library on its include path.
 
-#include "statement_guard.hpp"
+module;
 
+#include <sqlite3.h>
+
+#include <cassert>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <format>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+
+module cppreference.db;
+
+import :statement_guard;
 
 namespace cppreference::db
 {
@@ -66,6 +85,14 @@ namespace cppreference::db
         void bind_text(sqlite3_stmt* stmt, const int index, const std::string_view value,
                        const std::string_view operation, sqlite3* db)
         {
+            // sqlite3_bind_text takes its length as an int, so a value larger than
+            // that narrows to a prefix while the cache key still claims the whole
+            // page -- a silent wrong answer rather than a visible failure. The bytes
+            // come from a page body off the network, so the bound is stated instead
+            // of assumed. Debug-time only, and a page would have to be over 2 GiB to
+            // reach it.
+            assert(value.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()));
+
             const int code = sqlite3_bind_text(stmt, index, value.data(),
                                                static_cast<int>(value.size()), SQLITE_TRANSIENT);
             if (code != SQLITE_OK)
@@ -102,18 +129,42 @@ namespace cppreference::db
         }
     } // namespace
 
-    SqliteDb::SqliteDb(std::string_view path)
-        : path_{std::string{path}}
+    // The resources themselves. Everything sqlite is named here and nowhere else,
+    // which is what keeps the interface clean of the C library.
+    struct SqliteDb::impl
     {
-        init();
-    }
+        explicit impl(const std::string_view path)
+            : path_{std::string{path}}
+        {
+            init();
+        }
 
-    SqliteDb::~SqliteDb()
-    {
-        release();
-    }
+        ~impl()
+        {
+            release();
+        }
 
-    void SqliteDb::release()
+        impl(const impl&) = delete;
+        impl& operator=(const impl&) = delete;
+        impl(impl&&) = delete;
+        impl& operator=(impl&&) = delete;
+
+        void init();
+        // Releases what was opened so far. Called from ~impl and from init()'s
+        // error path, because a throw from a constructor never runs a destructor.
+        void release();
+
+        std::string path_;
+        sqlite3* db_ = nullptr;
+        sqlite3_stmt* stmt_get_ = nullptr;
+        sqlite3_stmt* stmt_put_ = nullptr;
+        sqlite3_stmt* stmt_evict_expired_ = nullptr;
+        sqlite3_stmt* stmt_evict_oldest_ = nullptr;
+        sqlite3_stmt* stmt_size_ = nullptr;
+        sqlite3_stmt* stmt_row_count_ = nullptr;
+    };
+
+    void SqliteDb::impl::release()
     {
         for (sqlite3_stmt* stmt : {stmt_get_, stmt_put_, stmt_evict_expired_, stmt_evict_oldest_,
                                    stmt_size_, stmt_row_count_})
@@ -141,7 +192,7 @@ namespace cppreference::db
         }
     }
 
-    void SqliteDb::init()
+    void SqliteDb::impl::init()
     {
         // A throw from a constructor never runs the destructor, so anything this
         // sequence opened before the failure has to be released here:
@@ -205,16 +256,27 @@ namespace cppreference::db
         }
     }
 
+    SqliteDb::SqliteDb(const std::string_view path)
+        : impl_{std::make_unique<impl>(path)}
+    {
+    }
+
+    // Defined here rather than defaulted in the interface: destroying a
+    // unique_ptr needs impl to be a complete type, and the interface keeps it
+    // forward-declared on purpose.
+    SqliteDb::~SqliteDb() = default;
+
     // ── Queries ───────────────────────────────────────────────────────────────
 
     std::optional<std::string> SqliteDb::get(const std::string_view key) const
     {
-        const detail::StatementGuard guard{stmt_get_};
+        impl& store = *impl_;
+        const detail::StatementGuard guard{store.stmt_get_};
 
-        bind_text(stmt_get_, 1, key, "get", db_);
-        bind_int64(stmt_get_, 2, now_seconds(), "get", db_);
+        bind_text(store.stmt_get_, 1, key, "get", store.db_);
+        bind_int64(store.stmt_get_, 2, current_timestamp(), "get", store.db_);
 
-        const int code = sqlite3_step(stmt_get_);
+        const int code = sqlite3_step(store.stmt_get_);
 
         // No row, or a row whose TTL has passed, is an answer: the cache holds
         // nothing for that key. Only a real failure leaves this function.
@@ -225,16 +287,16 @@ namespace cppreference::db
 
         if (code != SQLITE_ROW)
         {
-            fail("get", code, db_);
+            fail("get", code, store.db_);
         }
 
-        const char* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt_get_, 0));
+        const char* text = reinterpret_cast<const char*>(sqlite3_column_text(store.stmt_get_, 0));
         if (text == nullptr)
         {
             // A row that claims to have content but reads back empty is corruption
             // or an out-of-memory in the conversion, never "absent": the WHERE
             // clause already excludes expired rows and the column is NOT NULL.
-            fail("get", SQLITE_NOTFOUND, db_);
+            fail("get", SQLITE_NOTFOUND, store.db_);
         }
 
         return std::string{text};
@@ -242,12 +304,14 @@ namespace cppreference::db
 
     std::size_t SqliteDb::size_bytes() const
     {
-        return read_counter(stmt_size_, db_, "size");
+        impl& store = *impl_;
+        return read_counter(store.stmt_size_, store.db_, "size");
     }
 
     std::size_t SqliteDb::row_count() const
     {
-        return read_counter(stmt_row_count_, db_, "row_count");
+        impl& store = *impl_;
+        return read_counter(store.stmt_row_count_, store.db_, "row_count");
     }
 
     // ── Commands ──────────────────────────────────────────────────────────────
@@ -255,36 +319,34 @@ namespace cppreference::db
     void SqliteDb::put(const std::string_view key, const std::string_view value,
                        const int64_t ttl_seconds) const
     {
-        const detail::StatementGuard guard{stmt_put_};
-        const int64_t expires_at = now_seconds() + ttl_seconds;
+        impl& store = *impl_;
+        const detail::StatementGuard guard{store.stmt_put_};
+        const int64_t expires_at = current_timestamp() + ttl_seconds;
 
-        bind_text(stmt_put_, 1, key, "put", db_);
-        bind_text(stmt_put_, 2, value, "put", db_);
-        bind_int64(stmt_put_, 3, expires_at, "put", db_);
+        bind_text(store.stmt_put_, 1, key, "put", store.db_);
+        bind_text(store.stmt_put_, 2, value, "put", store.db_);
+        bind_int64(store.stmt_put_, 3, expires_at, "put", store.db_);
 
-        check_done(sqlite3_step(stmt_put_), "put", db_);
+        check_done(sqlite3_step(store.stmt_put_), "put", store.db_);
     }
 
     void SqliteDb::evict_expired() const
     {
-        const detail::StatementGuard guard{stmt_evict_expired_};
+        impl& store = *impl_;
+        const detail::StatementGuard guard{store.stmt_evict_expired_};
 
-        bind_int64(stmt_evict_expired_, 1, now_seconds(), "evict_expired", db_);
+        bind_int64(store.stmt_evict_expired_, 1, current_timestamp(), "evict_expired", store.db_);
 
-        check_done(sqlite3_step(stmt_evict_expired_), "evict_expired", db_);
+        check_done(sqlite3_step(store.stmt_evict_expired_), "evict_expired", store.db_);
     }
 
     void SqliteDb::evict_oldest(const size_t count) const
     {
-        const detail::StatementGuard guard{stmt_evict_oldest_};
+        impl& store = *impl_;
+        const detail::StatementGuard guard{store.stmt_evict_oldest_};
 
-        bind_int64(stmt_evict_oldest_, 1, static_cast<int64_t>(count), "evict_oldest", db_);
+        bind_int64(store.stmt_evict_oldest_, 1, static_cast<int64_t>(count), "evict_oldest", store.db_);
 
-        check_done(sqlite3_step(stmt_evict_oldest_), "evict_oldest", db_);
-    }
-
-    int64_t SqliteDb::now_seconds()
-    {
-        return current_timestamp();
+        check_done(sqlite3_step(store.stmt_evict_oldest_), "evict_oldest", store.db_);
     }
 } // namespace cppreference::db

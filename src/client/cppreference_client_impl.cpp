@@ -1,13 +1,31 @@
-#include "client.hpp"
+// Module implementation unit for cppreference.client.
+//
+// httplib.h is included here and nowhere else in the layer: the HTTP client and
+// the mutex that serialises its use are members of Client::impl, defined below, so
+// no cpp-httplib type appears in the module interface. A consumer that imports
+// cppreference.client compiles without cpp-httplib on its search path, which is
+// what the firewall target checks.
 
-#include "retry_budget.hpp"
+module;
+
+#include <httplib.h>
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstddef>
 #include <iomanip>
+#include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+
+module cppreference.client;
 
 namespace cppreference::client
 {
@@ -75,26 +93,45 @@ namespace cppreference::client
                                     backoff);
     }
 
+    // The HTTP client, and the lock that serialises it. One Client is shared by
+    // every worker in the pool and a Get() on the same httplib::Client from two
+    // threads is not safe, so the pair is created and destroyed together here, out
+    // of the interface's sight.
+    struct Client::impl
+    {
+        impl(const std::string& base_url, const std::chrono::seconds timeout)
+            : http{std::make_unique<httplib::Client>(base_url)}
+        {
+            http->set_follow_location(true);
+            http->set_connection_timeout(timeout);
+            http->set_read_timeout(timeout);
+            http->set_default_headers({
+                {
+                    "User-Agent",
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                }
+            });
+        }
+
+        std::unique_ptr<httplib::Client> http;
+        std::mutex mutex;
+    };
+
     Client::Client(std::string base_url, std::chrono::seconds timeout, const std::size_t max_retries,
                  const std::size_t retry_delay_ms)
         : base_url_{std::move(base_url)}
           , timeout_{timeout}
           , max_retries_{max_retries}
           , retry_delay_{retry_delay_ms}
-          , http_{std::make_unique<httplib::Client>(base_url_)}
+          , impl_{std::make_unique<impl>(base_url_, timeout_)}
     {
-        http_->set_follow_location(true);
-        http_->set_connection_timeout(timeout_);
-        http_->set_read_timeout(timeout_);
-        http_->set_default_headers({
-            {
-                "User-Agent",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-            }
-        });
     }
 
-    std::pair<std::optional<std::string>, std::size_t> Client::search(std::string_view query)
+    // Declared in the interface, defined here: destroying the unique_ptr needs impl
+    // to be a complete type, and the interface keeps it forward-declared.
+    Client::~Client() = default;
+
+    std::pair<std::optional<std::string>, std::size_t> Client::search(std::string_view query) const
     {
         std::size_t retries = 0;
         const std::size_t max_attempts = max_retries_ + 1;
@@ -104,8 +141,8 @@ namespace cppreference::client
         {
             auto res = [this, &query]()
             {
-                std::lock_guard<std::mutex> lock{http_mutex_};
-                return http_->Get("/index.php?search=" + url_encode(query));
+                std::lock_guard<std::mutex> lock{impl_->mutex};
+                return impl_->http->Get("/index.php?search=" + url_encode(query));
             }();
 
             if (!res)
@@ -217,7 +254,7 @@ namespace cppreference::client
         return {std::nullopt, retries};
     }
 
-    std::optional<std::string> Client::get_page_content(std::string_view title)
+    std::optional<std::string> Client::get_page_content(std::string_view title) const
     {
         const RetryBudget budget{timeout_};
 
@@ -225,8 +262,8 @@ namespace cppreference::client
         {
             auto res = [this, &title]()
             {
-                std::lock_guard<std::mutex> lock{http_mutex_};
-                return http_->Get("/api.php?action=query&prop=revisions&rvprop=content&format=json&titles="
+                std::lock_guard<std::mutex> lock{impl_->mutex};
+                return impl_->http->Get("/api.php?action=query&prop=revisions&rvprop=content&format=json&titles="
                     + url_encode(title));
             }();
 
@@ -289,7 +326,7 @@ namespace cppreference::client
         return std::nullopt;
     }
 
-    std::optional<std::string> Client::get_page_html(std::string_view title)
+    std::optional<std::string> Client::get_page_html(std::string_view title) const
     {
         const RetryBudget budget{timeout_};
 
@@ -297,8 +334,8 @@ namespace cppreference::client
         {
             auto res = [this, &title]()
             {
-                std::lock_guard<std::mutex> lock{http_mutex_};
-                return http_->Get("/" + std::string(title));
+                std::lock_guard<std::mutex> lock{impl_->mutex};
+                return impl_->http->Get("/" + std::string(title));
             }();
 
             if (!res)

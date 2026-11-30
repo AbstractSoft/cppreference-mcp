@@ -1,7 +1,8 @@
-#ifndef CPPREFERENCE_REQUEST_CONTEXT_HPP
-#define CPPREFERENCE_REQUEST_CONTEXT_HPP
+module;
 
 #include <string>
+
+export module cppreference.protocol:request_context;
 
 namespace cppreference::server
 {
@@ -10,7 +11,7 @@ namespace cppreference::server
     // HTTP layer at all. Empty strings mean "not supplied", which is why they are
     // std::string rather than std::string_view -- the values outlive the call that
     // read them off the request.
-    struct RequestContext
+    export struct RequestContext
     {
         bool http = false;
         std::string protocol_version;
@@ -18,5 +19,3 @@ namespace cppreference::server
         std::string name;
     };
 } // namespace cppreference::server
-
-#endif // CPPREFERENCE_REQUEST_CONTEXT_HPP

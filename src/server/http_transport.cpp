@@ -1,5 +1,9 @@
 #include "http_transport.hpp"
 
+// Era and RequestContext are named here: the status a failure travels on depends
+// on the era the request was served under.
+import cppreference.protocol;
+
 #include <nlohmann/json.hpp>
 #include <string>
 

@@ -1,8 +1,9 @@
-#ifndef CPPREFERENCE_SECTION_HPP
-#define CPPREFERENCE_SECTION_HPP
+module;
 
 #include <cstddef>
 #include <string>
+
+export module cppreference.parser:section;
 
 namespace cppreference::parser
 {
@@ -14,7 +15,7 @@ namespace cppreference::parser
     // the trimmer needs it -- the first version recomputed it at each use site.
     // The members are initialised so a default-constructed Section can never be
     // read as if it held a real range.
-    struct Section
+    export struct Section
     {
         std::size_t start_line = 0;
         std::size_t end_line = 0;
@@ -22,5 +23,3 @@ namespace cppreference::parser
         bool is_noise = false;
     };
 } // namespace cppreference::parser
-
-#endif // CPPREFERENCE_SECTION_HPP

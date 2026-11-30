@@ -1,7 +1,11 @@
-#include "config.hpp"
+// Module implementation unit for cppreference.config.
+//
+// This is where the document is read. The configuration library is imported in the
+// module purview rather than the global module fragment because the loader names
+// one of its types directly, and it is the only unit in the layer that does: an
+// importer of cppreference.config sees section structs and never a JSON document.
 
-#include "configuration.hpp"
-#include "numeric_setting.hpp"
+module;
 
 #include <array>
 #include <cstddef>
@@ -9,6 +13,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+module cppreference.config;
+
+import configuration;
 
 namespace cppreference::config
 {
@@ -68,18 +76,22 @@ namespace cppreference::config
             }
         }
 
-        // configuration leaves an absent key at whatever the object already
-        // holds, and the reader starts from a freshly constructed one. Seeding
-        // the document is what makes that "whatever" the default instead of
-        // zero: the file wins wherever it speaks, and a default fills only what
-        // it left out. A missing section is created too, so a file that says
-        // nothing about "cache" still starts.
+        // The library leaves an absent key at whatever the object already holds,
+        // and a read starts from a freshly constructed one: get<T>() binds into a
+        // value-initialised T, so an absent field keeps zero, false or empty
+        // rather than a default. Seeding the document is what makes that "whatever"
+        // the intended default instead: the file wins wherever it speaks, and a
+        // default fills only what it left out. A missing section is created too, so
+        // a file that says nothing about "cache" still starts — set() builds the
+        // intermediate objects the key path needs.
         //
-        // A template because Configuration::set() is one: forwarding the value's
-        // type keeps nlohmann::json out of this file, whose only JSON contact is
-        // through the configuration library.
+        // A template because configuration::configuration::set() is one, constrained
+        // by the library's storable concept: forwarding the value's type is what lets
+        // a bool, a size_t and a const char* each reach the overload that stores
+        // them. nlohmann::json stays out of this file entirely — the library has no
+        // JSON type in its interface, so it could not be named here if we wanted it.
         template <typename T>
-        void set_if_absent(configuration::Configuration& cfg, const std::string_view key,
+        void set_if_absent(configuration::configuration& cfg, const std::string_view key,
                            const T& value)
         {
             if (!cfg.has(key))
@@ -88,7 +100,7 @@ namespace cppreference::config
             }
         }
 
-        void apply_defaults(configuration::Configuration& cfg)
+        void apply_defaults(configuration::configuration& cfg)
         {
             set_if_absent(cfg, "cache.enabled", default_cache_enabled);
             set_if_absent(cfg, "cache.path", default_cache_path);
@@ -101,7 +113,7 @@ namespace cppreference::config
             }
         }
 
-        void apply_ranges(const configuration::Configuration& cfg)
+        void apply_ranges(const configuration::configuration& cfg)
         {
             for (const auto& setting : numeric_settings)
             {
@@ -113,11 +125,12 @@ namespace cppreference::config
                               setting.key);
             }
         }
+
         // Shared by both Config constructors once a document exists: read the four
         // sections, then validate every value the read produced. A free function
-        // rather than a private member, so that config.hpp never names the
+        // rather than a private member, so that the interface never names the
         // configuration library at all.
-        void load_and_validate(const configuration::Configuration& cfg, ApplicationConfig& out)
+        void load_and_validate(const configuration::configuration& cfg, ApplicationConfig& out)
         {
             out.cache = cfg.get<CacheConfig>("cache");
             out.client = cfg.get<ClientConfig>("client");
@@ -130,7 +143,9 @@ namespace cppreference::config
 
     Config::Config(const std::string_view config_path)
     {
-        configuration::Configuration cfg{std::string{config_path}};
+        // The path is read here, at construction: there is no lazy loading, so a
+        // file that cannot be opened or parsed throws before anyone reads a value.
+        configuration::configuration cfg{config_path};
         apply_defaults(cfg);
         load_and_validate(cfg, app_config_);
     }
@@ -140,7 +155,7 @@ namespace cppreference::config
         // Default-constructed: an empty document, which apply_defaults() fills
         // completely. Nothing is read from disk, so a missing file cannot fail
         // here the way a named path can.
-        configuration::Configuration cfg;
+        configuration::configuration cfg;
         apply_defaults(cfg);
         load_and_validate(cfg, app_config_);
     }

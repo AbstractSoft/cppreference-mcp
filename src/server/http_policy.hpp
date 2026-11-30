@@ -1,10 +1,15 @@
 #ifndef CPPREFERENCE_HTTP_POLICY_HPP
 #define CPPREFERENCE_HTTP_POLICY_HPP
 
+// RequestHeaders is the module's. The rules below stay free functions in a header:
+// they are the seam's admission layer, and they take the facts by view rather than
+// by an httplib type, which is what lets the same checks run in the pre-routing
+// handler and in the unit tests.
+import cppreference.protocol;
+
 #include <cstddef>
 #include <string_view>
 
-#include "http_request_headers.hpp"
 #include "http_verdict.hpp"
 
 // Transport-level admission rules for the JSON-RPC endpoint. These are

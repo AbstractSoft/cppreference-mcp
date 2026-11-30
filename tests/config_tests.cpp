@@ -1,5 +1,8 @@
+// The config layer is a module: the loader, the four section structs and the
+// DefaultsOnly tag all arrive through this import.
+import cppreference.config;
+
 #include "gtest/gtest.h"
-#include "config/config.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -235,46 +238,72 @@ TEST(ConfigTest, RejectsPortBelowPrivilegedFloor)
 
 // ── Negative values ──────────────────────────────────────────────────────────
 //
-// A negative number is not rejected when it is read into a size_t: it wraps to
-// a huge value. Only the upper bound of each range catches it, which is why
-// every unsigned field needs one.
+// A negative number never reaches an unsigned field. The library checks that a
+// number fits the target integer type before it converts, so the read fails with
+// "-5 does not fit the target integer type", naming the key it was reading and
+// the field inside it. Before that check existed the value wrapped to a huge
+// size_t and only the upper bound of each range caught it, which is how these
+// seven settings were protected; the bound still guards the too-large positive,
+// so it stays. Either way the promise these tests pin is the end-to-end one: a
+// negative setting is rejected before the server starts.
 
 TEST(ConfigTest, RejectsNegativeTtl)
 {
-    expect_rejects(with_value("cache", "default_ttl_seconds", -5), "cache.default_ttl_seconds");
+    expect_rejects(with_value("cache", "default_ttl_seconds", -5), "key 'cache': field 'default_ttl_seconds'");
 }
 
 TEST(ConfigTest, RejectsNegativeMaxSizeMb)
 {
-    expect_rejects(with_value("cache", "max_size_mb", -1), "cache.max_size_mb");
+    expect_rejects(with_value("cache", "max_size_mb", -1), "key 'cache': field 'max_size_mb'");
 }
 
 TEST(ConfigTest, RejectsNegativeTimeoutSeconds)
 {
-    // Regression: with a lower-bound-only check this wrapped to a huge timeout
-    // and passed.
-    expect_rejects(with_value("client", "timeout_seconds", -5), "client.timeout_seconds");
+    // Regression: this once wrapped to a huge timeout and passed, with the
+    // library converting blindly and our check having a lower bound only.
+    expect_rejects(with_value("client", "timeout_seconds", -5), "key 'client': field 'timeout_seconds'");
 }
 
 TEST(ConfigTest, RejectsNegativeRetryDelayMs)
 {
     // Regression: this exact value was accepted and the server started anyway.
-    expect_rejects(with_value("client", "rate_limit_retry_delay_ms", -100), "client.rate_limit_retry_delay_ms");
+    expect_rejects(with_value("client", "rate_limit_retry_delay_ms", -100), "key 'client': field 'rate_limit_retry_delay_ms'");
 }
 
 TEST(ConfigTest, RejectsNegativeMaxRetries)
 {
-    expect_rejects(with_value("client", "max_retries", -1), "client.max_retries");
+    expect_rejects(with_value("client", "max_retries", -1), "key 'client': field 'max_retries'");
 }
 
 TEST(ConfigTest, RejectsNegativeThreadPoolSize)
 {
-    expect_rejects(with_value("server", "thread_pool_size", -1), "server.thread_pool_size");
+    expect_rejects(with_value("server", "thread_pool_size", -1), "key 'server': field 'thread_pool_size'");
 }
 
 TEST(ConfigTest, RejectsNegativeHttpPort)
 {
-    expect_rejects(with_value("server", "http_port", -1), "server.http_port");
+    // http_port is the one unsigned int among the seven: the fit is checked
+    // against the field's own type, so -1 is refused for the same reason.
+    expect_rejects(with_value("server", "http_port", -1), "key 'server': field 'http_port'");
+}
+
+// ── Numbers outside what an integer can hold ────────────────────────────────
+//
+// 1e300 is a legal JSON number and no integer type holds it. Reading it into a
+// 64-bit integer used to be undefined behaviour that saturated to INT64_MAX on
+// arm64, arriving as -1 with only our lower bound left to stop it. The library
+// checks the range before converting now, and these assertions match that
+// specific message rather than any rejection: "does not fit a 64-bit integer" is
+// proof the conversion was refused, where falling back to the old behaviour would
+// surface as our own range text instead. Both messages are the observed ones,
+// captured from a run on 2026-11-30:
+//
+//   key 'cache': field 'default_ttl_seconds': configuration: number does not fit a 64-bit integer
+//   key 'server': field 'http_port': configuration: number does not fit a 64-bit integer
+TEST(ConfigTest, RejectsFloatBeyondAnyIntegerRange)
+{
+    expect_rejects(R"({ "cache": { "default_ttl_seconds": 1e300 } })", "does not fit a 64-bit integer");
+    expect_rejects(R"({ "server": { "http_port": 1e300 } })", "does not fit a 64-bit integer");
 }
 
 // ── Defaults for keys the file leaves out ────────────────────────────────────
@@ -334,8 +363,10 @@ TEST(ConfigTest, MissingFieldInsideASectionUsesItsDefault)
 TEST(ConfigTest, SectionWrittenAsNullIsRejected)
 {
     // The key is present, so no default is seeded into it, and null is not a
-    // bool. The failure must not be papered over by the default.
-    expect_rejects(with_value("cache", "enabled", nullptr), "Field 'enabled'");
+    // bool. The failure must not be papered over by the default. The library
+    // names the failing member and the key that led to it, so the message reads
+    // "key 'cache': field 'enabled': configuration: expected a boolean, found null".
+    expect_rejects(with_value("cache", "enabled", nullptr), "field 'enabled'");
 }
 
 TEST(ConfigTest, NonObjectSectionIsRejected)

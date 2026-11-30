@@ -1,5 +1,8 @@
+// The retry budget is an exported part of the client module: two constants, the
+// deadline predicate, and the budget class the client runs each call against.
+import cppreference.client;
+
 #include "gtest/gtest.h"
-#include "client/retry_budget.hpp"
 
 #include <chrono>
 

@@ -1,7 +1,17 @@
+// Both layers are modules now, and this file imports each of them directly rather
+// than letting one reach the other: it names db::SqliteDb in the fixtures that
+// build stores by hand, and cache::Cache in the tests above them.
+import cppreference.cache;
+import cppreference.db;
+
 #include "gtest/gtest.h"
 
-#include "cache/cache.hpp"
-#include "db/sqlite_db.hpp"
+// The module keeps sqlite3.h to its own implementation unit — that is the whole
+// point of the pimpl — so a consumer that wants the C API asks for it directly.
+// These fixtures do: they build stores by hand, with a trigger that aborts inserts
+// and a view where a table is expected, to reach the command-failure paths that a
+// well-formed database cannot produce.
+#include <sqlite3.h>
 
 #include <unistd.h>
 

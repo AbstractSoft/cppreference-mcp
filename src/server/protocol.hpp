@@ -1,15 +1,17 @@
 #ifndef CPPREFERENCE_PROTOCOL_HPP
 #define CPPREFERENCE_PROTOCOL_HPP
 
+// Era and RequestContext are the module's; the dispatcher that reads them is the
+// seam that still speaks JSON, so this header imports rather than includes them.
+import cppreference.protocol;
+
 #include <array>
 #include <functional>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 
-#include "era.hpp"
 #include "protocol_response.hpp"
-#include "request_context.hpp"
 
 namespace cppreference::server
 {

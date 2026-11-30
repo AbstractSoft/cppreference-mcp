@@ -23,6 +23,10 @@ out/
 *.dylib
 *.exe
 
+# The generated CMake database, reached through the symlink at the repo root.
+# Never commit a copy of it: a stale one points clangd at another project.
+compile_commands.json
+
 # Project-specific
 build.sh
 list.txt
@@ -44,8 +48,3 @@ sessions/
 *.log
 *.html
 *.md
-# fuzzer-generated corpus units (the seeds below are checked in)
-tests/fuzz_corpus/*
-!tests/fuzz_corpus/legacy_initialize.json
-!tests/fuzz_corpus/legacy_tools_call.json
-!tests/fuzz_corpus/modern_tools_list.json

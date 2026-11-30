@@ -1,7 +1,8 @@
-#ifndef CPPREFERENCE_RETRY_BUDGET_HPP
-#define CPPREFERENCE_RETRY_BUDGET_HPP
+module;
 
 #include <chrono>
+
+export module cppreference.client:retry_budget;
 
 namespace cppreference::client
 {
@@ -9,24 +10,24 @@ namespace cppreference::client
     // retries and backoff together. The retry loops stop as soon as another
     // attempt would not fit, so a backed-off request cannot outlive the wait its
     // caller committed to.
-    inline constexpr int request_budget_timeouts = 5;
+    export inline constexpr int request_budget_timeouts = 5;
 
     // The caller waits one timeout longer than the client's own budget: the
     // client then reports the failure itself, and the caller's timeout stays the
     // last resort for a request that wedged inside cpp-httplib.
-    inline constexpr int caller_wait_timeouts = request_budget_timeouts + 1;
+    export inline constexpr int caller_wait_timeouts = request_budget_timeouts + 1;
 
     // True when waiting out `backoff` and then running one more full request still
     // ends before `deadline`. Split out from RetryBudget so it can be tested
     // against fixed time points instead of a wall clock.
-    [[nodiscard]] bool fits_before_deadline(
+    export [[nodiscard]] bool fits_before_deadline(
         std::chrono::steady_clock::time_point now,
         std::chrono::steady_clock::time_point deadline,
         std::chrono::milliseconds request_timeout,
         std::chrono::milliseconds backoff);
 
     // Wall-clock budget for a single Client call, started when the call starts.
-    class RetryBudget
+    export class RetryBudget
     {
     public:
         // request_timeout * request_budget_timeouts.
@@ -46,5 +47,3 @@ namespace cppreference::client
         std::chrono::steady_clock::time_point deadline_;
     };
 } // namespace cppreference::client
-
-#endif // CPPREFERENCE_RETRY_BUDGET_HPP

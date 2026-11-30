@@ -1,6 +1,15 @@
 #ifndef CPPREFERENCE_SERVER_HPP
 #define CPPREFERENCE_SERVER_HPP
 
+// Config, the cache and the HTTP client live in modules now; this header is still a
+// header — the server is the composition root and its interface carries
+// nlohmann::json — so it imports rather than includes. The members below are held
+// by value, which is why all three imports have to be here rather than in the
+// implementation file: a header that owns storage needs complete types.
+import cppreference.cache;
+import cppreference.client;
+import cppreference.config;
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,9 +18,6 @@
 #include <string>
 #include <string_view>
 
-#include "cache/cache.hpp"
-#include "client/client.hpp"
-#include "config/config.hpp"
 #include "protocol.hpp"
 
 #include "thread_pool.hpp"

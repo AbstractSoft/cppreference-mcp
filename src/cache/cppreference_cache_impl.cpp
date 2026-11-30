@@ -1,8 +1,25 @@
-#include "cache.hpp"
+// Module implementation unit for cppreference.cache.
+//
+// There is nothing third-party to hide here: the layer below already turned sqlite
+// into a module interface. What this unit keeps out of the interface is the
+// definition of db::SqliteDb itself, so the destructor that frees the store is
+// compiled once, in this translation unit, and not at every site that destroys a
+// Cache.
+
+module;
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+
+module cppreference.cache;
+
+import cppreference.db;
 
 namespace cppreference::cache
 {
@@ -23,6 +40,10 @@ namespace cppreference::cache
         , db_{std::make_unique<db::SqliteDb>(db_path)}
     {
     }
+
+    // Defined out of line for one destruction sequence shared by every importer
+    // rather than an inline one per translation unit.
+    Cache::~Cache() = default;
 
     std::optional<std::string> Cache::get(std::string_view key) const
     {

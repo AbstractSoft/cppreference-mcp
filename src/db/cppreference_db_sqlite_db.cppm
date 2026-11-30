@@ -1,13 +1,13 @@
-#ifndef CPPREFERENCE_DB_HPP
-#define CPPREFERENCE_DB_HPP
+module;
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
-#include <sqlite3.h>
 #include <string>
 #include <string_view>
 
-#include "sqlite_error.hpp"
+export module cppreference.db:sqlite_db;
 
 namespace cppreference::db
 {
@@ -16,11 +16,18 @@ namespace cppreference::db
     // something and return nothing. There is no bool anywhere to ignore, so a
     // failed write cannot pass for a successful one.
     //
-    // Methods are const because this class is a handle over sqlite3* and
-    // sqlite3_stmt*, which are pointer-to-implementation: the handle does not
-    // change when a row is written. Non-const commands would be the stronger
-    // statement, but Cache reaches the store through the handle either way.
-    class SqliteDb
+    // Methods are const because this class is a handle: the handle does not change
+    // when a row is written. It is now a handle over one pointer rather than over
+    // eight, because a module interface cannot name a type that its importer cannot
+    // see, and sqlite3* / sqlite3_stmt* belong to the C library. Everything the
+    // handle points at -- the database, the WAL pragma, the seven prepared
+    // statements -- lives in impl, in the implementation unit, where sqlite3.h is
+    // included and the pointers are allowed to exist.
+    //
+    // That costs a destructor definition outside the interface: ~SqliteDb is
+    // declared here and defined where impl is complete, which is the one thing a
+    // unique_ptr to an incomplete type insists on.
+    export class SqliteDb
     {
     public:
         // Opens the database, applies the WAL pragma, creates the schema and
@@ -35,31 +42,18 @@ namespace cppreference::db
 
         // ── Queries ───────────────────────────────────────────────────────────
         [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
-        [[nodiscard]] size_t size_bytes() const;
-        [[nodiscard]] size_t row_count() const;
+        [[nodiscard]] std::size_t size_bytes() const;
+        [[nodiscard]] std::size_t row_count() const;
 
         // ── Commands ──────────────────────────────────────────────────────────
-        void put(std::string_view key, std::string_view value, int64_t ttl_seconds) const;
+        void put(std::string_view key, std::string_view value, std::int64_t ttl_seconds) const;
         void evict_expired() const;
-        void evict_oldest(size_t count) const;
+        void evict_oldest(std::size_t count) const;
 
     private:
-        static int64_t now_seconds();
-        void init();
-        // Releases what was opened so far. Called from the destructor and from
-        // init()'s error path, because a throw from a constructor never runs the
-        // destructor.
-        void release();
+        // The SQLite resources, and the only place that names them.
+        struct impl;
 
-        std::string path_;
-        sqlite3* db_ = nullptr;
-        sqlite3_stmt* stmt_get_ = nullptr;
-        sqlite3_stmt* stmt_put_ = nullptr;
-        sqlite3_stmt* stmt_evict_expired_ = nullptr;
-        sqlite3_stmt* stmt_evict_oldest_ = nullptr;
-        sqlite3_stmt* stmt_size_ = nullptr;
-        sqlite3_stmt* stmt_row_count_ = nullptr;
+        std::unique_ptr<impl> impl_;
     };
 } // namespace cppreference::db
-
-#endif // CPPREFERENCE_DB_HPP

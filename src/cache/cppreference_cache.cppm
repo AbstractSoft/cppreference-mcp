@@ -1,5 +1,4 @@
-#ifndef CPPREFERENCE_CACHE_HPP
-#define CPPREFERENCE_CACHE_HPP
+module;
 
 #include <atomic>
 #include <cstddef>
@@ -10,7 +9,9 @@
 #include <string>
 #include <string_view>
 
-#include "db/sqlite_db.hpp"
+export module cppreference.cache;
+
+import cppreference.db;
 
 namespace cppreference::cache
 {
@@ -21,12 +22,24 @@ namespace cppreference::cache
     // drop. Storage failures arrive as db::SqliteError, which leaves the choice
     // of what to do about them to the caller -- a failed write does not have to
     // fail the request whose page is already in hand.
-    class Cache
+    //
+    // This module is one type, so the primary interface unit holds it directly: a
+    // partition that only forwards a single class to a primary that only re-exports
+    // it would be two files where one says everything.
+    //
+    // The destructor is declared here and defined in the implementation unit, so
+    // the pimpl is destroyed by one compiled sequence rather than by an inline one
+    // instantiated in every importer. Unlike SqliteDb and Client, this is not a
+    // completeness requirement: db::SqliteDb arrives complete through the public
+    // dependency, and an inline defaulted destructor compiles at a consumer's
+    // destruction site -- checked by flipping it in this file and building a
+    // consumer that imports only cppreference.cache.
+    export class Cache
     {
     public:
         Cache(std::string_view db_path, int64_t ttl_seconds, std::size_t max_size_mb,
               std::size_t evict_check_interval = 50);
-        ~Cache() = default;
+        ~Cache();
         Cache(const Cache&) = delete;
         Cache& operator=(const Cache&) = delete;
         Cache(Cache&&) = delete;
@@ -58,5 +71,3 @@ namespace cppreference::cache
         mutable std::atomic<int64_t> get_call_count_{0};
     };
 } // namespace cppreference::cache
-
-#endif // CPPREFERENCE_CACHE_HPP

@@ -1,7 +1,8 @@
-#ifndef CPPREFERENCE_STATEMENT_GUARD_HPP
-#define CPPREFERENCE_STATEMENT_GUARD_HPP
+module;
 
 #include <sqlite3.h>
+
+export module cppreference.db:statement_guard;
 
 namespace cppreference::db::detail
 {
@@ -11,7 +12,18 @@ namespace cppreference::db::detail
     // in place, so the next call on it would read the wrong row -- and a function
     // that returns early on a failed bind exits through here rather than
     // remembering to reset on each path by hand.
-    class StatementGuard
+    //
+    // An interface partition that the primary interface imports without
+    // re-exporting it, which is how a module keeps a type for itself: units of
+    // cppreference.db import this partition and name the guard, while an importer
+    // of the module can reach the class but not name it. (It has to be an interface
+    // partition rather than an implementation one for a dull reason — only an
+    // interface partition may carry export declarations at all.)
+    //
+    // That also settles why it may speak sqlite3_stmt*: a type the C library owns,
+    // with no business in an interface, sits behind a boundary consumers cannot see
+    // through.
+    export class StatementGuard
     {
     public:
         explicit StatementGuard(sqlite3_stmt* stmt)
@@ -34,5 +46,3 @@ namespace cppreference::db::detail
         sqlite3_stmt* stmt_;
     };
 } // namespace cppreference::db::detail
-
-#endif // CPPREFERENCE_STATEMENT_GUARD_HPP

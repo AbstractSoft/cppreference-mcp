@@ -1,5 +1,6 @@
+import cppreference.parser;
+
 #include "gtest/gtest.h"
-#include "parser/html_to_md.hpp"
 
 using namespace cppreference::parser;
 
