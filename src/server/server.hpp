@@ -51,7 +51,11 @@ namespace cppreference::server
         explicit Server(const config::Config& cfg);
         ~Server();
         void run();
-        void shutdown();
+
+        // Requests that the listener exit. Safe to call from another thread while
+        // run() is executing; it does not destroy anything, so the thread running
+        // run() must be joined before the Server itself goes away.
+        void shutdown() const;
 
     private:
         nlohmann::json handle_tools_call_sync(const nlohmann::json& params);

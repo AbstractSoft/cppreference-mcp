@@ -571,8 +571,12 @@ if(BUILD_TESTS)
         tests/http_transport_tests.cpp
         tests/cache_tests.cpp
         tests/client_budget_tests.cpp
+        tests/integration_tests.cpp
         src/server/protocol.cpp
         src/server/http_transport.cpp
+        # The integration suite drives the composition root over a socket, so it
+        # compiles the listener and its wiring in, exactly as the executable does.
+        src/server/server.cpp
     )
 
     target_link_libraries(cppreference-mcp-tests PRIVATE
@@ -585,14 +589,18 @@ if(BUILD_TESTS)
         cppreference_config
         cppreference_cache
         cppreference_client
+        # server.hpp names ThreadPool, and server.cpp is compiled in below.
+        thread_pool::thread_pool
     )
 
-    # No include directory for the configuration library, for sqlite3, or for
-    # html_md on this target: each is reached through a module or through a link
-    # that keeps its headers to itself. The tests get ${CMAKE_SOURCE_DIR}/src only,
-    # for the seam headers that are still headers.
+    # No include directory for the configuration library, or for
+    # sqlite3, or for html_md on this target: each is reached through a module or through a
+    # link that keeps its headers to itself. The tests get ${CMAKE_SOURCE_DIR}/src only,
+    # for the seam headers that are still headers, plus the thread_pool header the
+    # composition root includes.
     target_include_directories(cppreference-mcp-tests PRIVATE
         ${CMAKE_SOURCE_DIR}/src
+        ${thread_pool_SOURCE_DIR}/include
     )
 
     if(ENABLE_COVERAGE)

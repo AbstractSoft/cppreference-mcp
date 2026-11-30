@@ -98,7 +98,7 @@ namespace cppreference::server
                   // The client stops retrying on its own budget, which is one
                   // timeout shorter than this wait, so timing out here means
                   // the request wedged rather than merely backed off.
-                  auto timeout = std::chrono::seconds{
+                  const auto timeout = std::chrono::seconds{
                       config_.get_client_config().timeout_seconds *
                       client::caller_wait_timeouts
                   };
@@ -170,14 +170,25 @@ namespace cppreference::server
         shutdown();
     }
 
-    void Server::shutdown()
+    void Server::shutdown() const
     {
+        // Asks the listener to exit and does nothing else. The thread that called
+        // run() owns the httplib::Server until listen() returns, and that loop still
+        // writes its own members on the way out — resetting the pointer here freed
+        // the object under it, which AddressSanitizer caught as a test stopped the
+        // server from another thread. ~Server() destroys it, so a caller that ran
+        // the listener on its own thread has to join that thread first and then let
+        // the Server go.
+        //
+        // This is the same call the signal handler makes, so the shutdown path a
+        // supervisor uses is the one production already exercises.
         if (http_server_)
         {
             http_server_->stop();
-            http_server_.reset();
-            g_http_server = nullptr;
         }
+
+        // Nothing left for a signal to claim: stop() has already been asked for.
+        g_http_server = nullptr;
     }
 
     void Server::run()
