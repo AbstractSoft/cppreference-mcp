@@ -26,7 +26,6 @@
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
-#include <unordered_map>
 
 #include "http_policy.hpp"
 #include "http_transport.hpp"
@@ -45,132 +44,6 @@ namespace cppreference::server
     {
         // Largest JSON-RPC request body accepted over HTTP (1 MiB).
         constexpr size_t max_request_body_bytes = 1024 * 1024;
-
-        // Map common queries to their cppreference page titles
-        std::string query_to_title(const std::string& query)
-        {
-            static const std::unordered_map<std::string, std::string> map = {
-                {"std::vector", "cpp/container/vector"},
-                {"std::map", "cpp/container/map"},
-                {"std::unordered_map", "cpp/container/unordered_map"},
-                {"std::string", "cpp/string/basic_string"},
-                {"std::shared_ptr", "cpp/memory/shared_ptr"},
-                {"std::unique_ptr", "cpp/memory/unique_ptr"},
-                {"std::thread", "cpp/thread/thread"},
-                {"std::async", "cpp/thread/async"},
-                {"std::future", "cpp/thread/future"},
-                {"std::promise", "cpp/thread/promise"},
-                {"std::atomic", "cpp/atomic/atomic"},
-                {"std::mutex", "cpp/thread/mutex"},
-                {"std::lock_guard", "cpp/thread/lock_guard"},
-                {"std::unique_lock", "cpp/thread/unique_lock"},
-                {"std::condition_variable", "cpp/thread/condition_variable"},
-                {"std::function", "cpp/utility/functional/function"},
-                {"std::bind", "cpp/utility/functional/bind"},
-                {"std::make_shared", "cpp/memory/make_shared"},
-                {"std::make_unique", "cpp/memory/make_unique"},
-                {"std::optional", "cpp/utility/optional/optional"},
-                {"std::variant", "cpp/utility/variant/variant"},
-                {"std::any", "cpp/utility/any/any"},
-                {"std::tuple", "cpp/utility/tuple/tuple"},
-                {"std::pair", "cpp/utility/pair/pair"},
-                {"std::array", "cpp/array/array"},
-                {"std::deque", "cpp/container/deque"},
-                {"std::list", "cpp/container/list"},
-                {"std::forward_list", "cpp/container/forward_list"},
-                {"std::set", "cpp/container/set"},
-                {"std::unordered_set", "cpp/container/unordered_set"},
-                {"std::stack", "cpp/container/stack"},
-                {"std::queue", "cpp/container/queue"},
-                {"std::priority_queue", "cpp/container/priority_queue"},
-                {"std::algorithm", "cpp/algorithm/algorithm"},
-                {"std::sort", "cpp/algorithm/sort"},
-                {"std::find", "cpp/algorithm/find"},
-                {"std::transform", "cpp/algorithm/transform"},
-                {"std::copy", "cpp/algorithm/copy"},
-                {"std::move", "cpp/utility/move/move"},
-                {"std::forward", "cpp/utility/forward/forward"},
-                {"std::swap", "cpp/utility/swap/swap"},
-                {"std::enable_shared_from_this", "cpp/memory/enable_shared_from_this"},
-                {"std::weak_ptr", "cpp/memory/weak_ptr"},
-                {"std::iostream", "cpp/io/cin"},
-                {"std::ifstream", "cpp/io/basic_ifstream"},
-                {"std::ofstream", "cpp/io/basic_ofstream"},
-                {"std::stringstream", "cpp/io/basic_stringstream"},
-                {"std::filesystem", "cpp/filesystem/directory_iterator"},
-                {"std::chrono", "cpp/chrono/chrono"},
-                {"std::regex", "cpp/regex/regex"},
-                {"uint64_t", "cpp/utility/integer/uint64_t"},
-                {"int64_t", "cpp/utility/integer/int64_t"},
-                {"int32_t", "cpp/utility/integer/int32_t"},
-                {"int8_t", "cpp/utility/integer/int8_t"},
-                {"size_t", "cpp/utility/integer/size_t"},
-                {"ptrdiff_t", "cpp/utility/integer/ptrdiff_t"},
-                {"nullptr_t", "cpp/utility/nullptr_t/nullptr_t"},
-            };
-
-            auto it = map.find(query);
-            if (it != map.end())
-            {
-                return it->second;
-            }
-
-            // Strip "std::" prefix and try common namespaces
-            std::string base = query;
-            if (base.substr(0, 5) == "std::")
-            {
-                base = base.substr(5);
-            }
-
-            // Remove template parameters
-            auto lt = base.find('<');
-            if (lt != std::string::npos)
-            {
-                base = base.substr(0, lt);
-            }
-
-            // Try common namespaces
-            if (base == "vector" || base == "map" || base == "set" || base == "deque" ||
-                base == "list" || base == "array" || base == "stack" || base == "queue" ||
-                base == "unordered_map" || base == "unordered_set" || base == "forward_list")
-            {
-                return "cpp/container/" + base;
-            }
-            if (base == "string" || base == "wstring")
-            {
-                return "cpp/string/basic_string";
-            }
-            if (base == "shared_ptr" || base == "unique_ptr" || base == "weak_ptr" ||
-                base == "make_shared" || base == "make_unique" || base == "atomic" ||
-                base == "enable_shared_from_this")
-            {
-                return "cpp/memory/" + base;
-            }
-            if (base == "thread" || base == "async" || base == "future" || base == "promise" ||
-                base == "mutex" || base == "lock_guard" || base == "unique_lock" ||
-                base == "condition_variable")
-            {
-                return "cpp/thread/" + base;
-            }
-            if (base == "optional" || base == "variant" || base == "any" || base == "tuple" ||
-                base == "pair" || base == "function" || base == "bind" ||
-                base == "move" || base == "forward" || base == "swap")
-            {
-                return "cpp/utility/" + base;
-            }
-            if (base == "algorithm" || base == "sort" || base == "find" || base == "transform" ||
-                base == "copy")
-            {
-                return "cpp/algorithm/" + base;
-            }
-            if (base == "filesystem" || base == "chrono" || base == "regex")
-            {
-                return "cpp/" + base;
-            }
-
-            // Fallback: try cpp/ prefix
-            return "cpp/" + base;
-        }
 
         // Written by the thread that enters listen() and read by the one that
         // receives the signal, so it is atomic: a plain pointer would be a data
@@ -369,28 +242,35 @@ namespace cppreference::server
         }
 
         auto [title_opt, retries] = client_.search(search_query);
-        std::string title;
 
-        if (title_opt.has_value())
+        if (!title_opt.has_value())
         {
-            title = title_opt.value();
-            if (retries > 0)
-            {
-                log_message(std::format("Search succeeded after {} retries", retries));
-            }
+            // No guessed title: cppreference's own search is the only thing that
+            // decides where a name lives. A mapping table here answered for pages
+            // the search never found, and it could not be kept correct as the
+            // site's structure changed.
+            log_message(std::format("No search results for \"{}\" after {} retries", search_query,
+                                    retries));
+
+            return nlohmann::json{
+                {"resultType", "complete"},
+                {
+                    "content", nlohmann::json::array({
+                        nlohmann::json{
+                            {"type", "text"},
+                            {"text", std::format("No cppreference page found for '{}'", search_query)}
+                        }
+                    })
+                },
+                {"isError", true},
+                {"_meta", Protocol::result_meta()}
+            };
         }
-        else
+
+        const std::string title = *title_opt;
+        if (retries > 0)
         {
-            title = query_to_title(query);
-            if (retries > 0)
-            {
-                log_message(std::format("Search failed for \"{}\" after {} retries, using fallback title: {}",
-                                        search_query, retries, title));
-            }
-            else
-            {
-                log_message(std::format("No search results for \"{}\", using fallback title: {}", search_query, title));
-            }
+            log_message(std::format("Search succeeded after {} retries", retries));
         }
 
         std::string content;
