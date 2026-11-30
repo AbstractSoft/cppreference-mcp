@@ -67,7 +67,7 @@ namespace cppreference::client
         std::optional<std::string> get_page_content(std::string_view title) const;
 
     private:
-        // The HTTP client and the lock that serialises its use.
+        // The HTTP client and the lock that serializes its use.
         struct impl;
 
         std::string base_url_;

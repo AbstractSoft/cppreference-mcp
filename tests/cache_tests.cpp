@@ -421,7 +421,7 @@ TEST_F(CacheTest, ConcurrentReadersAndWriterSerialise)
 TEST_F(CacheTest, ZeroCheckIntervalIsClampedNotDividedBy)
 {
     // A zero interval used to reach `count % interval`, which is undefined
-    // behaviour and a crash on most platforms.
+    // behavior and a crash on most platforms.
     cache::Cache cache{path_.string(), 300, 50, 0};
     cache.put("page:k", "v");
     EXPECT_NO_THROW(cache.get("page:k"));

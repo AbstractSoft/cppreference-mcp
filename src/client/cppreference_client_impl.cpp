@@ -18,7 +18,7 @@
 // Module implementation unit for cppreference.client.
 //
 // httplib.h is included here and nowhere else in the layer: the HTTP client and
-// the mutex that serialises its use are members of Client::impl, defined below, so
+// the mutex that serializes its use are members of Client::impl, defined below, so
 // no cpp-httplib type appears in the module interface. A consumer that imports
 // cppreference.client compiles without cpp-httplib on its search path, which is
 // what the firewall target checks.
@@ -110,7 +110,7 @@ namespace cppreference::client
                                     backoff);
     }
 
-    // The HTTP client, and the lock that serialises it. One Client is shared by
+    // The HTTP client, and the lock that serializes it. One Client is shared by
     // every worker in the pool and a Get() on the same httplib::Client from two
     // threads is not safe, so the pair is created and destroyed together here, out
     // of the interface's sight.

@@ -30,7 +30,7 @@ namespace cppreference::parser
     //
     // is_noise is decided once, when the section is found, and read back wherever
     // the trimmer needs it -- the first version recomputed it at each use site.
-    // The members are initialised so a default-constructed Section can never be
+    // The members are initialized so a default-constructed Section can never be
     // read as if it held a real range.
     export struct Section
     {
