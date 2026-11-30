@@ -20,7 +20,7 @@
 
 // RequestHeaders is the module's. The rules below stay free functions in a header:
 // they are the seam's admission layer, and they take the facts by view rather than
-// by an httplib type, which is what lets the same checks run in the pre-routing
+// by a httplib type, which is what lets the same checks run in the pre-routing
 // handler and in the unit tests.
 import cppreference.protocol;
 
@@ -37,25 +37,27 @@ namespace cppreference::server::http_policy
 {
     namespace detail
     {
-        inline char ascii_lower(char chr)
+        inline char ascii_lower(const char chr)
         {
             return (chr >= 'A' && chr <= 'Z') ? static_cast<char>(chr - 'A' + 'a') : chr;
         }
 
-        inline bool contains_case_insensitive(std::string_view haystack, std::string_view needle)
+        inline bool contains_case_insensitive(const std::string_view haystack, const std::string_view needle)
         {
             if (needle.empty() || needle.size() > haystack.size())
             {
                 return false;
             }
+
             for (std::size_t offset = 0; offset + needle.size() <= haystack.size(); ++offset)
             {
                 std::size_t matched = 0;
                 while (matched < needle.size() &&
-                       ascii_lower(haystack[offset + matched]) == ascii_lower(needle[matched]))
+                    ascii_lower(haystack[offset + matched]) == ascii_lower(needle[matched]))
                 {
                     ++matched;
                 }
+
                 if (matched == needle.size())
                 {
                     return true;
@@ -74,28 +76,35 @@ namespace cppreference::server::http_policy
         {
             return true;
         }
+
         return accept.find("application/json") != std::string_view::npos &&
-               accept.find("text/event-stream") != std::string_view::npos;
+            accept.find("text/event-stream") != std::string_view::npos;
     }
 
     inline Verdict check_request(const RequestHeaders& headers)
     {
         if (headers.method != "POST")
         {
-            return Verdict{false, status_method_not_allowed, invalid_request,
-                           "Method Not Allowed: the JSON-RPC endpoint accepts POST only"};
+            return Verdict{
+                .accepted = false, .status = status_method_not_allowed, .jsonrpc_code = invalid_request,
+                .message = "Method Not Allowed: the JSON-RPC endpoint accepts POST only"
+            };
         }
 
         if (!accepts_response_types(headers.accept))
         {
-            return Verdict{false, status_not_acceptable, invalid_request,
-                           "Not Acceptable: send Accept: application/json, text/event-stream"};
+            return Verdict{
+                .accepted = false, .status = status_not_acceptable, .jsonrpc_code = invalid_request,
+                .message = "Not Acceptable: send Accept: application/json, text/event-stream"
+            };
         }
 
         if (headers.content_type.find("application/json") == std::string_view::npos)
         {
-            return Verdict{false, status_bad_request, invalid_request,
-                           "Content-Type must be application/json"};
+            return Verdict{
+                .accepted = false, .status = status_bad_request, .jsonrpc_code = invalid_request,
+                .message = "Content-Type must be application/json"
+            };
         }
 
         // cpp-httplib only applies payload_max_length to Content-Length
@@ -103,20 +112,26 @@ namespace cppreference::server::http_policy
         // are rejected here, before any of the body is buffered.
         if (detail::contains_case_insensitive(headers.transfer_encoding, "chunked"))
         {
-            return Verdict{false, status_length_required, invalid_request,
-                           "Length Required: chunked transfer encoding is not supported; send Content-Length"};
+            return Verdict{
+                .accepted = false, .status = status_length_required, .jsonrpc_code = invalid_request,
+                .message = "Length Required: chunked transfer encoding is not supported; send Content-Length"
+            };
         }
 
         if (!headers.has_content_length)
         {
-            return Verdict{false, status_length_required, invalid_request,
-                           "Length Required: a Content-Length header is required"};
+            return Verdict{
+                .accepted = false, .status = status_length_required, .jsonrpc_code = invalid_request,
+                .message = "Length Required: a Content-Length header is required"
+            };
         }
 
         if (headers.content_length > headers.max_body_bytes)
         {
-            return Verdict{false, status_payload_too_large, invalid_request,
-                           "Payload Too Large: request body exceeds the 1 MiB limit"};
+            return Verdict{
+                .accepted = false, .status = status_payload_too_large, .jsonrpc_code = invalid_request,
+                .message = "Payload Too Large: request body exceeds the 1 MiB limit"
+            };
         }
 
         return Verdict{};

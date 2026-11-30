@@ -51,6 +51,7 @@ namespace cppreference::server
             {
                 error["data"] = std::move(data);
             }
+
             return nlohmann::json{{"jsonrpc", "2.0"}, {"id", id}, {"error", std::move(error)}};
         }
 
@@ -79,6 +80,7 @@ namespace cppreference::server
                     return true;
                 }
             }
+
             return false;
         }
 
@@ -102,6 +104,7 @@ namespace cppreference::server
             {
                 versions.push_back(legacy);
             }
+
             return versions;
         }
     } // namespace
@@ -311,7 +314,7 @@ namespace cppreference::server
 
         // initialize with modern _meta is a client-side era confusion, not a
         // transport error, so answer -32601 before checking the mirrored
-        // headers. Otherwise the client sees a misleading -32020.
+        // headers. Otherwise, the client sees a misleading -32020.
         if (method == "initialize")
         {
             return wrap(error_response(
