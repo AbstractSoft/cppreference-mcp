@@ -42,6 +42,27 @@ namespace cppreference::server
 {
     namespace
     {
+        // A relative path named in config.json belongs to the program, not to
+        // whoever launched it. The working directory is not a configuration
+        // decision -- the same rule that keeps config.json beside the binary -- so
+        // this resolves against that directory: the cache file and the dumps land in
+        // the same place however the process is started. An absolute path is taken as
+        // written, and so is a relative one when the platform cannot say where the
+        // executable lives.
+        std::filesystem::path resolve_data_path(const std::string& configured)
+        {
+            std::filesystem::path path{configured};
+
+            if (path.is_absolute())
+            {
+                return path;
+            }
+
+            const auto dir = config::executable_directory();
+
+            return dir.empty() ? path : (dir / path).lexically_normal();
+        }
+
         // Largest JSON-RPC request body accepted over HTTP (1 MiB).
         constexpr size_t max_request_body_bytes = 1024 * 1024;
 
@@ -72,7 +93,8 @@ namespace cppreference::server
               cfg.get_client_config().rate_limit_retry_delay_ms
           }
           , cache_{
-              cfg.get_cache_config().path,
+              // Cache takes the path as text, which is what configuration stores.
+              resolve_data_path(cfg.get_cache_config().path).string(),
               // TTL is a size_t in configuration but signed here on purpose:
               // it is added to a wall-clock time in SqliteDb::put.
               static_cast<int64_t>(cfg.get_cache_config().default_ttl_seconds),
@@ -202,7 +224,10 @@ namespace cppreference::server
         // transport was removed, along with port 0, which used to select it.
         const unsigned int http_port = config_.get_server_config().http_port;
         log_message(std::format("HTTP server starting on port {}", http_port));
-        log_message(std::format("Cache initialized: {}", config_.get_cache_config().path));
+        // The resolved path, because the configured one is often relative and the
+        // operator needs to know which file is actually being written.
+        log_message(std::format("Cache initialized: {}",
+                                resolve_data_path(config_.get_cache_config().path).string()));
 
         // Deliberately minimal, and sound for the pinned cpp-httplib v0.16.0:
         // Server::stop() reads is_running_ (std::atomic<bool>), exchanges
@@ -359,18 +384,20 @@ namespace cppreference::server
         {
             try
             {
-                std::filesystem::create_directories("files");
+                const auto dumps = resolve_data_path("files");
+                std::filesystem::create_directories(dumps);
                 std::string safe_title = title;
                 std::ranges::replace(safe_title, '/', '_');
                 std::ranges::replace(safe_title, ' ', '_');
 
-                std::string markdown_path = "files/" + safe_title + ".md";
-                std::string html_path = "files/" + safe_title + ".html";
+                const auto markdown_path = dumps / (safe_title + ".md");
+                const auto html_path = dumps / (safe_title + ".html");
 
-                std::ofstream(markdown_path) << content;
-                std::ofstream(html_path) << html;
+                std::ofstream{markdown_path} << content;
+                std::ofstream{html_path} << html;
 
-                log_message(std::format("Dumped: {}, and {}", markdown_path, html_path));
+                log_message(std::format("Dumped: {}, and {}",
+                                        markdown_path.string(), html_path.string()));
             }
             catch (const std::exception& e)
             {

@@ -22,40 +22,8 @@ import cppreference.config;
 #include <iostream>
 #include <system_error>
 
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#elif defined(__linux__)
-#include <unistd.h>
-#endif
-
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
-
 namespace
 {
-    // Empty when the platform call cannot report the executable's location.
-    std::filesystem::path get_exe_dir()
-    {
-#if defined(__APPLE__)
-        char path[PATH_MAX];
-        uint32_t size = sizeof(path);
-        if (_NSGetExecutablePath(path, &size) == 0)
-        {
-            return std::filesystem::path{path}.parent_path();
-        }
-#elif defined(__linux__)
-        char path[PATH_MAX];
-        ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
-        if (len != -1)
-        {
-            path[len] = '\0';
-            return std::filesystem::path{path}.parent_path();
-        }
-#endif
-        return {};
-    }
-
     // The config.json that belongs to this executable, or an empty path meaning
     // "no file — use the defaults".
     //
@@ -64,7 +32,7 @@ namespace
     // behave differently depending on how it happened to be launched.
     std::filesystem::path find_config_file()
     {
-        const auto exe_dir = get_exe_dir();
+        const auto exe_dir = cppreference::config::executable_directory();
         if (exe_dir.empty())
         {
             std::cerr << "Warning: cannot locate the executable, starting with defaults\n";

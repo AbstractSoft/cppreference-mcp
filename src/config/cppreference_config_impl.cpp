@@ -25,10 +25,21 @@
 module;
 
 #include <cstddef>
+#include <filesystem>
 #include <format>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 module cppreference.config;
 
@@ -36,6 +47,27 @@ import configuration;
 
 namespace cppreference::config
 {
+
+    std::filesystem::path executable_directory()
+    {
+#if defined(__APPLE__)
+        char path[PATH_MAX];
+        uint32_t size = sizeof(path);
+        if (_NSGetExecutablePath(path, &size) == 0)
+        {
+            return std::filesystem::path{path}.parent_path();
+        }
+#elif defined(__linux__)
+        const ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+        if (len != -1)
+        {
+            path[len] = '\0';
+            return std::filesystem::path{path}.parent_path();
+        }
+#endif
+        return {};
+    }
+
     namespace
     {
         // The bounds a written value has to land in. The default for each field is

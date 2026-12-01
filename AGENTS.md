@@ -1,5 +1,23 @@
 # cppreference-mcp
 
+## Working agreement
+
+- **An identified issue is reported and fixed, not just reported.** A finding
+  in a build, a test, a lint run, a live probe or a review is an item of work.
+  Report it with the evidence that produced it, then fix it in the same pass, or
+  state the one reason it is out of scope and who it belongs to. Listing a
+  defect and moving on is not a finished task.
+- **Never stop silently.** When something needs a decision the author has not
+  given — committing, pushing, deleting, rewriting a document, changing an
+  upstream dependency — ask, and say what the options are. Do not leave work
+  half-applied and end the turn without saying so, and do not idle waiting for a
+  prompt that names the next step: state what is next and continue, or ask the
+  one question that unblocks.
+- **Prose is written, not scripted.** A reflow script damaged this file once by
+  rewrapping paragraphs nobody asked it to touch. Line breaks in Markdown are
+  written by hand and checked with `markdownlint`; a tool may validate, not
+  rewrite.
+
 ## Build
 
 ```bash
@@ -520,6 +538,23 @@ evidence.
   the link but never the include directory. `gumbo` is private to `html_md` the
   same way.
 
+Two upstream defects are worked around in that module's passes rather than
+patched in `_deps/`, which a reconfigure would overwrite:
+
+- `Converter::codeBlock()` builds its fence from `max_backticks + 1`, which is
+  one backtick for ordinary C++ and no fence at all. `repair_code_fences()` is
+  the workaround; the upstream fix is `std::max(3, max_backticks + 1)`.
+- `Converter::table()` writes the delimiter row in its `<thead>` and bare `<tr>`
+  branches, but not in the `<tbody>` one — and HTML5 parsing puts every
+  cppreference `<tr>` in an implicit `<tbody>`, so that branch is the only one
+  that ever runs. Every table therefore arrived without a delimiter row.
+  `repair_tables()` is the workaround; the upstream fix is to write the
+  delimiter row after the first `<tbody>` row as well.
+
+Neither is worth a local patch of a fetched tree: the checks that would catch a
+regression are the parser suite and the dump lint, and both run against this
+repository.
+
 ### gumbo-parser (FetchContent)
 
 - Fetched from `https://codeberg.org/gumbo-parser/gumbo-parser.git`
@@ -549,13 +584,129 @@ evidence.
   substring tests are a `noise_fragments` table tested by one `any_of`, and the
   single-character cases (a bare `#`, an orphaned `:` `;` or `,`) look up in a
   string constant instead of comparing one by one.
+- **Validity passes**, in the order `convert_html_to_markdown` applies them. All
+  of them track fence state, because code is not prose to reformat:
+
+  - `repair_code_fences()` — html_md marks a code block with `max_backticks + 1`
+    backticks, which is **one** for ordinary C++, so every example arrived as loose
+    text in which `#include <vector>` parses as a heading. These markers become
+    a proper three-backtick fence tagged `cpp`, and a block left open by the
+    extraction is closed rather than allowed to swallow the rest. The machine
+    trusts local evidence over document-wide parity: a heading closes an open
+    block, a marker glued to a table row is split, and a marker with nothing to
+    fence is dropped, because one stray marker otherwise inverts code and prose
+    for the rest of the page while leaving the count even.
+  - `fence_unmarked_code()` — some declarations reach us with no `pre` element at
+    all. A run of them is fenced; a single ambiguous line is not, because
+    inventing a code block out of prose is the worse mistake.
+  - `fix_empty_links()` — `[atomic_bool](<>)` keeps its label and loses its
+    destination, so the syntax goes and the text stays.
+  - `fix_angle_bracket_labels()` — a label like `[<charconv>]` is eaten as an HTML
+    tag by a renderer; it becomes a code span.
+  - `unwrap_citation_links()` — footnote markers point at a references block the
+    extraction trimmed, so the anchor goes and the marker stays. Links to a
+    section that survived are kept.
+  - `tidy_text_lines()` — tabs become spaces anywhere; trailing spaces go outside
+    code only, since inside an example the spacing belongs to the code.
+  - `fix_list_structure()` — cppreference builds its description lists out of
+    divs, so a marker arrives alone on its line with the item text below it, and
+    a nested item can arrive under a flattened table row with nothing to nest
+    under. Marker and text are joined, the gap inside one list is closed (an
+    ordered list restarts its numbering after a blank line), and an orphaned
+    item loses its indent.
+  - `repair_tables()` — html_md renders a `<tbody>` table as bare pipe rows and
+    never writes the delimiter row, so every table arrived as prose full of
+    stray bars: Parameters, Member types, Member functions, Constants, the
+    invalidation tables and the defect reports. The rows are rebuilt into a GFM
+    table. A row continues on the next line only while the previous one left a
+    cell open (no trailing bar), which is the converter's mark for a cell that
+    held block content, joined back with `<br>`; a bar is a separator only at
+    the row edge or after whitespace, so `operator|=` stays one name and is
+    escaped; a column that is a lone `-` on every row is the separator column
+    and goes; rows are padded to the widest so GFM's drop of the cells past the
+    delimiter row loses nothing. A label row becomes the header only when the
+    block has more than one row and every cell is a short label — cppreference
+    writes no `<th>` at all, so this is the only evidence there is, and the
+    cost of a wrong guess is bold text, never lost content. A group heading the
+    converter swallowed into a row (`| ##### Observers |`) cannot live in a cell
+    and closes the table above it.
+  - `renumber_headings()` — the extractor writes `# title` above the page's own
+    `###` sections, skipping two levels; sections drop one level so the outline
+    is continuous.
+  - `fix_in_page_links()` — a target such as `(<#Member_types>)` is a MediaWiki
+    anchor, while the delivered headings produce GitHub-style anchors, so every
+    one of those links is dead where it lands. A destination is read as the text
+    between `<` and `>`, with any title after it, so a link that carries one is
+    still rewritten. The target becomes the anchor the heading really generates;
+    when no heading matches (the section was trimmed as noise), the text stays
+    and the link goes.
+  - `finalize_markdown_layout()` — at most one blank line between blocks (inside
+    a fence they are content), room around every fence, none at the edges, and
+    exactly one trailing newline. It also owns the blank line a list needs on
+    both sides, since CommonMark folds a list glued to the paragraph above it.
+
+  `.markdownlint.dumps.json` records the rules exempted from the dump lint, and
+  the two rules whose style is stated rather than switched off, each with its
+  reason; the check itself is under *Checking the generated markdown*.
+
 - Section extraction: finds the first useful `###` section (Template
   parameters) through the last useful section.
 - **Section trimming**: analyzes markdown from the end, identifies noise
   sections (See also, External links, References, Categories, Navigation,
   Tools, etc.) versus relevant sections (Example, Defect reports, Notes,
   Member functions, etc.), and removes trailing noise sections.
-- Blank line normalization: collapses 3+ consecutive blank lines to 2.
+- Blank line normalization: see `finalize_markdown_layout()` above. The older
+  string-level collapse of 3+ to 2 is gone; it was not fence-aware and could
+  eat a blank line inside an example.
+
+### Checking the generated markdown
+
+`dump_files` writes each converted page to `files/` **beside the executable** —
+`<title>.md` and `<title>.html`. Those files are the evidence that the converter
+is producing valid markdown, so they are linted, not deleted. They never enter
+the repository: `.gitignore` names the directory and both extensions.
+
+Measured 2026-12-01 on seven real pages converted offline from saved HTML —
+`std::span`, `std::vector`, `std::jthread`, `std::format`'s `format`, `to_string`,
+`std::atomic` and `std::experimental::ranges::sort` — **zero findings** under
+`.markdownlint.dumps.json`. That corpus is what the rules were tuned against, so
+re-run the check after any change to the passes.
+
+The file a dump was written from is the one to lint. A `.md` left in `files/`
+from an earlier build is stale evidence, not a finding: the cache stores the
+converted markdown, so a page served from cache keeps the dump its old build
+wrote. Re-convert its saved `.html` offline, or delete the cache row and look it
+up again, before reading a finding there as a defect in the current passes.
+
+```bash
+cd out/Debug && ./cppreference-mcp &
+lookup() {
+  curl -s -X POST http://127.0.0.1:8082/ \
+    -H 'Accept: application/json, text/event-stream' \
+    -H 'Content-Type: application/json' \
+    --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",
+      \"params\":{\"name\":\"cppreference-lookup\",\"arguments\":{\"query\":\"$1\"}}}"
+}
+lookup 'std::vector'
+pkill -f 'out/Debug/cppreference-mcp'
+markdownlint --config .markdownlint.dumps.json 'out/Debug/files/*.md' 2>&1
+```
+
+`markdownlint` writes its findings to **stderr** and leaves stdout empty, so
+piping it to `wc -l` reports zero on a run that found hundreds. Redirect `2>&1`
+when counting — the same trap as `ctest` exiting 0 with nothing registered.
+
+Two things that follow from cppreference rate-limiting, and both were learned the
+slow way here:
+
+- A lookup costs exactly one upstream request per uncached topic — the search
+  runs every call and only the page fetch is cached, so a warm call is cheap but
+  not free. Nothing else in the design needs the network, and the test suite
+  uses a mock for that reason.
+- The cache stores the converted markdown, not the HTML, so a dump cannot be
+  re-rendered offline. The validity passes are markdown-to-markdown, though, so
+  **a change to them is verified against the dumps already on disk** before any
+  request is spent on a new one.
 
 ### Key Design Decisions
 
@@ -563,6 +714,23 @@ evidence.
 
 - Uses the HTML search page (`/index.php?title=Special:Search`) instead
   of the broken MediaWiki JSON search API (which fails on `::` queries).
+- **A search that redirects has already answered.** MediaWiki sends a 302
+  straight to the article when a term names one page uniquely, so the search
+  client runs with `set_follow_location(false)` and reads `Location` as the title.
+  Following that redirect — which one shared client used to do — lands on the
+  article, where the first `/cpp/` links are the site's own navigation:
+  `std::ranges::sort` became "C++ compiler support", `::` became "C++ language",
+  `std::` became `std::rank`, each a real page served with `isError: false` and
+  nothing to hint at the mistake. A redirect to a non-article path (host
+  canonicalisation) is still followed and read as a listing.
+- The page is scanned for links only when it holds `mw-search-result` markup.
+  Without that marker there are no results, and inventing a title out of whatever
+  links a page contains is the bug above.
+- Hrefs and `Location` values go through `title_from_href()`: percent-decoded
+  first, then stripped of fragment and query. The site writes
+  `user_literal#Standard_library` with `%23`, and the raw href reached cache
+  keys and a dump named `cpp_language_user_literal%23Standard_library`. Exported
+  for the suite, the way the parser exports its validity passes.
 - Regex extracts `/cpp/...` hrefs from search results.
 - Returns the first `cpp/` path (e.g., `cpp/container/vector`).
 - Template arguments are stripped before the query (`std::shared_ptr<int>`
@@ -668,6 +836,13 @@ exist too; only the location `main` searches falls back.
 }
 ```
 
+- A **relative path** named in the file — `cache.path`, and the `files/`
+  directory `dump_files` writes to — resolves against the executable's
+  directory, not the working directory. Same rule as above: honouring a working
+  directory would let one binary open a different cache depending on how it was
+  launched. An absolute path is taken as written.
+  `config::executable_directory()` is the single place that asks the platform
+  where the program lives; `main.cpp` used to keep its own copy of that.
 - Default values live on the section structs as member initialisers, one value
   per field, in the same partition as the field. `Config` starts from those and
   lets the document overwrite only the keys it names: `get<Section>()`

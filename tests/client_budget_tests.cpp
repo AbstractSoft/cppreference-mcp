@@ -15,8 +15,9 @@
  * limitations under the License.
  */
 
-// The retry budget is an exported part of the client module: two constants, the
-// deadline predicate, and the budget class the client runs each call against.
+// The exported surface of the client module: the retry budget (two constants, the
+// deadline predicate, the class the client runs each call against) and the href
+// normalisation that turns whatever the search hands back into a page title.
 import cppreference.client;
 
 #include "gtest/gtest.h"
@@ -95,4 +96,47 @@ TEST(RetryBudgetTest, ClientGivesUpBeforeTheCallerStopsWaiting)
     // worker never sleeps past the response it is no longer going to send.
     EXPECT_EQ(caller_wait_timeouts, request_budget_timeouts + 1);
     EXPECT_GT(caller_wait_timeouts, 1);
+}
+
+
+// A search result's href, or a redirect's Location, becomes the title the cache is
+// keyed on and the dump file is named for. Both were polluted by the two shapes
+// below before they were stripped.
+TEST(TitleFromHref, RelativeArticlePathLosesOnlyItsLeadingSlash)
+{
+    EXPECT_EQ(title_from_href("/cpp/container/vector"), "cpp/container/vector");
+    EXPECT_EQ(title_from_href("/c/keyword/alignas"), "c/keyword/alignas");
+}
+
+TEST(TitleFromHref, PercentEncodingIsDecoded)
+{
+    // The site writes user_literal#Standard_library as %23 in an href, which landed
+    // in cache keys and in a dump named "cpp_language_user_literal%23Standard_library".
+    EXPECT_EQ(title_from_href("/cpp/language/user_literal%23Standard_library"),
+              "cpp/language/user_literal");
+    EXPECT_EQ(title_from_href("/cpp/string%20basic_string"), "cpp/string basic_string");
+}
+
+TEST(TitleFromHref, FragmentAndQueryNeverReachTheTitle)
+{
+    EXPECT_EQ(title_from_href("/cpp/atomic/atomic#Notes"), "cpp/atomic/atomic");
+    EXPECT_EQ(title_from_href("/cpp/thread/jthread?from=search"), "cpp/thread/jthread");
+}
+
+TEST(TitleFromHref, AbsoluteUrlKeepsThePathAfterTheHost)
+{
+    EXPECT_EQ(title_from_href("https://en.cppreference.com/cpp/algorithm/copy"),
+              "cpp/algorithm/copy");
+    // A redirect to the bare host has no article path in it: no title, so the caller
+    // follows the redirect and reads the page as the results listing it is.
+    EXPECT_TRUE(title_from_href("https://cppreference.com/").empty());
+}
+
+TEST(TitleFromHref, NonArticlePathsAreNotTitles)
+{
+    // /index.php is the search page itself; treating it as a title would fetch the
+    // search again and serve it as an answer.
+    EXPECT_TRUE(title_from_href("/index.php?title=Special:Search").empty());
+    EXPECT_TRUE(title_from_href("/skins/vector/styles.css").empty());
+    EXPECT_TRUE(title_from_href("").empty());
 }

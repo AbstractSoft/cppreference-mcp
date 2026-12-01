@@ -1,0 +1,25 @@
+{
+  "MD013": false,
+  "MD037": false,
+  "MD033": { "allowed_elements": ["br"] },
+  "MD029": false,
+  "MD060": { "style": "compact" },
+  "description": [
+    "Rules switched off for dump_files output, and why.",
+    "MD013 line-length: cppreference tables become one row per line, and a row is",
+    "not breakable, so the rule reports the page layout rather than a defect.",
+    "MD037 no-space-in-emphasis: the asterisks here are footnote markers such as",
+    "'(ex PGI)* |'. In CommonMark a '*' followed by whitespace cannot open an",
+    "emphasis run, so nothing renders italic -- the rule assumes authored prose.",
+    "MD033 inline HTML is allowed for 'br' only: a table cell holds one line, so the",
+    "break the converter left inside a cell becomes <br> and stays there.",
+    "MD029 ol-prefix: cppreference numbers a list from 2 where item 1 is the",
+    "heading above it, and every style this rule offers starts at 1. Renumbering",
+    "would rewrite the source's own numbering.",
+    "MD060 is enforced, not switched off; its style is stated because the default",
+    "picks whichever style is closest, and 'compact' -- a single space around each",
+    "cell -- is what the table repair writes.",
+    "Everything else stays on: a finding from another rule is a real defect in the",
+    "converted markdown."
+  ]
+}

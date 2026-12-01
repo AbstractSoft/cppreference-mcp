@@ -44,6 +44,10 @@ sessions/
 *.db-shm
 *.db-wal
 
+# dump_files output: machine-generated page conversions, checked
+# with markdownlint and never committed (see AGENTS.md).
+files/
+
 # logs and test files
 *.log
 *.html

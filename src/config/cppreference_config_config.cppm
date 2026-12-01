@@ -17,6 +17,7 @@
 
 module;
 
+#include <filesystem>
 #include <string_view>
 
 export module cppreference.config:config;
@@ -45,6 +46,15 @@ namespace cppreference::config
     // is read is the implementation unit's business, so nothing that only asks a
     // Config for a value has to know the loader exists. The section types it returns
     // are a different matter — each imports the library to describe its own binding.
+    // The directory holding this executable; empty when the platform call cannot
+    // report it. It is the anchor for every file that belongs to the program rather
+    // than to a caller: config.json is read from here and nowhere else, and a
+    // relative path named inside that file resolves against it rather than against
+    // the working directory, so the same binary opens the same cache and writes its
+    // dumps to the same place however it happens to be launched. An absolute path is
+    // taken as written.
+    export std::filesystem::path executable_directory();
+
     export class Config
     {
     public:

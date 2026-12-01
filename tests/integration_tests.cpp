@@ -138,6 +138,28 @@ namespace
                             // The client percent-encodes the query; httplib hands the
                             // decoded value back, so the map is keyed on plain text.
                             const auto term = req.get_param_value("search");
+
+                            // MediaWiki's direct hit: the search redirects to the
+                            // article instead of listing anything. This is the case
+                            // that used to return a navigation link as the answer.
+                            if (term == "std::ranges::sort")
+                            {
+                                ++redirects_;
+                                res.status = 302;
+                                res.set_header("Location",
+                                               base_url() + "/cpp/experimental/ranges/algorithm/sort");
+                                return;
+                            }
+
+                            // A page that is not a search result at all: no results
+                            // marker anywhere, so nothing may be inferred from its links.
+                            if (term == "notasearch")
+                            {
+                                ++redirects_;
+                                res.set_content(article_with_navigation_only(), "text/html");
+                                return;
+                            }
+
                             const auto found = titles_.find(term);
 
                             res.set_content(found == titles_.end() ? no_results_page()
@@ -156,6 +178,15 @@ namespace
                                 res.set_content(page(), "text/html");
                             });
             }
+
+            // The redirect target: an article whose first links are navigation, which
+            // is exactly what the search must not mistake for a result.
+            server_.Get("/cpp/experimental/ranges/algorithm/sort",
+                        [this](const httplib::Request&, httplib::Response& res)
+                        {
+                            ++pages_;
+                            res.set_content(redirect_target_article(), "text/html");
+                        });
 
             listening_ = server_.bind_to_port("127.0.0.1", port_);
             if (listening_)
@@ -183,6 +214,7 @@ namespace
         [[nodiscard]] std::string base_url() const { return "http://127.0.0.1:" + std::to_string(port_); }
 
         [[nodiscard]] int searches() const { return searches_.load(); }
+        [[nodiscard]] int redirects() const { return redirects_.load(); }
         [[nodiscard]] int search_attempts() const { return search_attempts_.load(); }
         [[nodiscard]] int pages() const { return pages_.load(); }
 
@@ -200,6 +232,36 @@ namespace
         [[nodiscard]] static std::string no_results_page()
         {
             return "<html><body><p>There were no results matching the query.</p></body></html>";
+        }
+
+        // What the 302 lands on. The only /cpp/ links near the top are the site's own
+        // navigation; the entity's page is the one carrying the marker below them, and
+        // the title is nowhere in a link at all.
+        [[nodiscard]] static std::string redirect_target_article()
+        {
+            return R"(<html><head><title>std::ranges::sort - cppreference</title></head><body>
+<h1>std::ranges::sort</h1>
+<p>Defined in header <a href="/cpp/header/algorithm">(&lt;algorithm&gt;)</a> ·
+<a href="/cpp/compiler_support">Compiler support</a> ·
+<a href="/cpp/ranges">Ranges library</a></p>
+<h3>Template parameters</h3>
+<ul><li>R - the range to sort</li></ul>
+<h3>Example</h3>
+<pre><code>#include &lt;algorithm&gt;
+#include &lt;vector&gt;
+int main() { std::vector&lt;int&gt; v{3,1,2}; std::ranges::sort(v); }</code></pre>
+<p>RANGESORTMARK-the-article-the-redirect-named</p>
+</body></html>)";
+        }
+
+        // A page with no results markup: the client must refuse rather than read a
+        // title out of whatever links it happens to contain.
+        [[nodiscard]] static std::string article_with_navigation_only()
+        {
+            return R"(<html><body><h1>Some page</h1>
+<p><a href="/cpp/language">Language support library</a></p>
+<p><a href="/cpp/container">Containers library</a></p>
+</body></html>)";
         }
 
         // Shaped like a rendered cppreference page in the one way that matters: the
@@ -224,6 +286,7 @@ namespace
         std::thread thread_;
         bool listening_ = false;
         std::atomic<int> searches_{0};
+        std::atomic<int> redirects_{0};
         std::atomic<int> search_attempts_{0};
         std::atomic<int> pages_{0};
         std::atomic<int> rate_limit_backlog_{0};
@@ -914,6 +977,38 @@ TEST_F(IntegrationTest, RateLimitedSearchIsRetriedAndSucceeds)
     EXPECT_EQ(upstream_.search_attempts(), 2);
     EXPECT_EQ(upstream_.searches(), 1);
     EXPECT_EQ(upstream_.pages(), 1);
+}
+
+TEST_F(IntegrationTest, SearchThatRedirectsToAnArticleFetchesThatArticle)
+{
+    const auto answer = post_legacy(envelope("tools/call", lookup_arguments("std::ranges::sort")));
+    expect_result(answer);
+
+    const auto body = parse_reply(answer);
+    ASSERT_TRUE(body.contains("result")) << body.dump();
+    EXPECT_FALSE(is_error(body));
+
+    const auto text = content_text(body);
+    // The article the redirect named, not the first /cpp/ link on it -- which used to
+    // be a navigation entry, and served 149 KB of the compiler-support table.
+    EXPECT_NE(text.find("RANGESORTMARK-the-article-the-redirect-named"), std::string::npos) << text;
+    EXPECT_NE(text.find("std::ranges::sort"), std::string::npos) << text;
+
+    EXPECT_EQ(upstream_.redirects(), 1);
+    EXPECT_EQ(upstream_.pages(), 1);
+}
+
+TEST_F(IntegrationTest, PageWithoutResultsMarkupIsNotReadForLinks)
+{
+    const auto answer = post_legacy(envelope("tools/call", lookup_arguments("notasearch")));
+    expect_result(answer);
+
+    const auto body = parse_reply(answer);
+    EXPECT_TRUE(is_error(body));
+    EXPECT_EQ(content_text(body), "No cppreference page found for 'notasearch'");
+
+    // No page fetched, because no title was invented out of a navigation link.
+    EXPECT_EQ(upstream_.pages(), 0);
 }
 
 TEST_F(IntegrationTest, MissingQueryIsRejectedBeforeTheHandlerRuns)

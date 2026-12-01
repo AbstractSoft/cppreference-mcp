@@ -49,6 +49,22 @@ namespace cppreference::client
     namespace
     {
         constexpr int http_status_ok = 200;
+        constexpr int http_status_moved = 301;
+        constexpr int http_status_found = 302;
+        constexpr int http_status_see_other = 303;
+        constexpr int http_status_temporary_redirect = 307;
+        constexpr int http_status_permanent_redirect = 308;
+
+        // MediaWiki answers a search with a unique title by redirecting to the article
+        // itself. That is the fastest route to the right page, and following it is the
+        // worst thing the search can do: an article's first /cpp/ links are its own
+        // navigation, which is how std::ranges::sort became "C++ compiler support".
+        bool is_redirect(const int status)
+        {
+            return status == http_status_moved || status == http_status_found
+                || status == http_status_see_other || status == http_status_temporary_redirect
+                || status == http_status_permanent_redirect;
+        }
         constexpr int http_status_too_many_requests = 429;
         constexpr int http_status_service_unavailable = 503;
 
@@ -84,6 +100,83 @@ namespace cppreference::client
         }
     } // namespace
 
+    // The inverse of url_encode, for the hrefs the site hands back: a title
+    // arrives as `%23` where the page name has a '#', and a cache key or a dump
+    // file name built from that is unreadable.
+    std::string url_decode(const std::string_view value)
+    {
+        std::string decoded;
+        decoded.reserve(value.size());
+
+        for (std::size_t i = 0; i < value.size(); ++i)
+        {
+            if (value[i] == '%' && i + 2 < value.size())
+            {
+                const auto hex = value.substr(i + 1, 2);
+
+                if (const auto bytes = std::stoul(std::string(hex), nullptr, 16); bytes <= 0x7F)
+                {
+                    decoded += static_cast<char>(bytes);
+                    i += 2;
+                    continue;
+                }
+            }
+
+            decoded += value[i];
+        }
+
+        return decoded;
+    }
+
+    // An href or a Location header becomes a page title: the path only, decoded,
+    // without its leading slash and without the fragment or query -- neither
+    // selects a different page, and both would leak into the cache key
+    // (`page:cpp/language/user_literal%23Standard_library`) and the dump name.
+    std::string title_from_href(const std::string& href)
+    {
+        std::string_view path = href;
+
+        // An absolute URL: keep what follows the third slash.
+        if (const auto scheme = path.find("://"); scheme != std::string_view::npos)
+        {
+            const auto host_end = path.find('/', scheme + 3);
+
+            if (host_end == std::string_view::npos)
+            {
+                return {};
+            }
+
+            path = path.substr(host_end);
+        }
+
+        // Decode first, then cut: the site writes a title's '#' as %23, so stripping
+        // the fragment before decoding leaves that delimiter encoded and it survives
+        // into the title -- which is exactly the key this normalization exists to stop.
+        std::string decoded = url_decode(path);
+
+        if (const auto cut = decoded.find_first_of("#?"); cut != std::string::npos)
+        {
+            decoded.erase(cut);
+        }
+
+        if (decoded.starts_with("/"))
+        {
+            decoded.erase(0, 1);
+        }
+
+        const std::string& title = decoded;
+
+        // Only an article path counts as a title; anything else (/index.php, a
+        // stylesheet) is not a page the caller can fetch by title.
+        if (title.starts_with("cpp/") || title.starts_with("c/"))
+        {
+            return title;
+        }
+
+        return {};
+    }
+
+
     bool fits_before_deadline(const std::chrono::steady_clock::time_point now,
                               const std::chrono::steady_clock::time_point deadline,
                               const std::chrono::milliseconds request_timeout,
@@ -118,19 +211,31 @@ namespace cppreference::client
     {
         impl(const std::string& base_url, const std::chrono::seconds timeout)
             : http{std::make_unique<httplib::Client>(base_url)}
+              , search{std::make_unique<httplib::Client>(base_url)}
         {
-            http->set_follow_location(true);
-            http->set_connection_timeout(timeout);
-            http->set_read_timeout(timeout);
-            http->set_default_headers({
-                {
-                    "User-Agent",
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                }
-            });
+            const auto configure = [&](httplib::Client& client, const bool follow)
+            {
+                client.set_follow_location(follow);
+                client.set_connection_timeout(timeout);
+                client.set_read_timeout(timeout);
+                client.set_default_headers({
+                    {
+                        "User-Agent",
+                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    }
+                });
+            };
+
+            // The page request follows redirects, because an article path can move.
+            // The search request must not: its 302 IS the answer, and following it
+            // lands on a page whose navigation links read as results.
+            configure(*http, true);
+            configure(*search, false);
         }
 
         std::unique_ptr<httplib::Client> http;
+        // The search client: same host, redirects left unfollowed on purpose.
+        std::unique_ptr<httplib::Client> search;
         std::mutex mutex;
     };
 
@@ -159,8 +264,28 @@ namespace cppreference::client
             auto res = [this, &query]()
             {
                 std::lock_guard<std::mutex> lock{impl_->mutex};
-                return impl_->http->Get("/index.php?search=" + url_encode(query));
+                return impl_->search->Get("/index.php?search=" + url_encode(query));
             }();
+
+            if (res && is_redirect(res->status))
+            {
+                // MediaWiki's direct-hit redirect names the article. Take it.
+                const std::string title = title_from_href(res->get_header_value("Location"));
+
+                if (!title.empty())
+                {
+                    return {title, retries};
+                }
+
+                // A redirect to something that is not an article -- a host
+                // canonicalisation, a locale move -- so follow it and read the page as
+                // the results listing it was meant to be.
+                res = [this, &query]()
+                {
+                    std::lock_guard<std::mutex> lock{impl_->mutex};
+                    return impl_->http->Get("/index.php?search=" + url_encode(query));
+                }();
+            }
 
             if (!res)
             {
@@ -230,14 +355,26 @@ namespace cppreference::client
                             pos = heading + 1;
                             continue;
                         }
-                        return {href.substr(1), retries}; // Remove leading /
+                        if (const std::string title = title_from_href(href); !title.empty())
+                        {
+                            return {title, retries};
+                        }
                     }
 
                     pos = heading + 1;
                 }
             }
 
-            // Fallback: look for any /cpp/ link in the page
+            // Fallback, guarded: within a results listing the first article link is a
+            // fair answer even if the result block markup changed. Without any results
+            // marker the page is not a search at all -- it is an article, a category, an
+            // error -- and its links are navigation, which is how a wrong page used to
+            // be returned with total confidence.
+            if (res->body.find("mw-search-result") == std::string::npos)
+            {
+                return {std::nullopt, retries};
+            }
+
             std::size_t pos = 0;
             while (pos != std::string::npos)
             {
@@ -259,7 +396,10 @@ namespace cppreference::client
                 if (href.starts_with("/cpp/") && !href.starts_with("/cpp/header") && !href.starts_with(
                     "/cpp/experimental"))
                 {
-                    return {href.substr(1), retries};
+                    if (const std::string title = title_from_href(href); !title.empty())
+                    {
+                        return {title, retries};
+                    }
                 }
 
                 pos = href_end + 1;

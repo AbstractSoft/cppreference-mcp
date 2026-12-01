@@ -41,6 +41,11 @@ namespace cppreference::client
     // safe. Hiding the client also hides the ~Client() that would otherwise need it
     // complete at every destruction site, which is why the destructor is declared
     // here and defaulted there.
+    // An href or a redirect's Location header as a page title: decoded, path only,
+    // with no fragment or query. Exported for the suite the way the parser exports
+    // its validity passes, because the shapes below are what leaked into cache keys.
+    export std::string title_from_href(const std::string& href);
+
     export class Client
     {
     public:
