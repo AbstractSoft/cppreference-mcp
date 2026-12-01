@@ -17,6 +17,16 @@
   rewrapping paragraphs nobody asked it to touch. Line breaks in Markdown are
   written by hand and checked with `markdownlint`; a tool may validate, not
   rewrite.
+- **Two documents, two audiences.** `README.md` is what an operator reads: the
+  tool and its argument, the build and run commands, the configuration keys with
+  their defaults and bounds, the protocol and transport rules, what the converter
+  repairs, how to point a client at the port. This file is what a maintainer
+  reads: the module rules, the threading and lifetime decisions, the traps
+  measured the hard way, the gates. A change to a default, a key, a tool name or
+  schema, a protocol revision, a transport status or a build command belongs in
+  both: the README states the behaviour a user depends on, this file states the
+  reason it is that way. Edit one and the other goes stale, and the stale one is
+  what a newcomer follows.
 
 ## Build
 
@@ -51,8 +61,9 @@ out of the selection.
 binary, and the binary finds it through its build-tree rpath.
 
 Two build directories, no more: `cmake-build-debug` and `cmake-build-release`. The
-opt-in extras (`-DBUILD_TESTS=ON`, `-DENABLE_COVERAGE=ON`) are switches on the
-Debug directory, not separate directories of their own.
+opt-in extras (`-DBUILD_TESTS=ON`, `-DENABLE_COVERAGE=ON`, `-DENABLE_SANITIZERS=ON`,
+`-DENABLE_FUZZING=ON`) are switches on the Debug directory, not separate
+directories of their own.
 
 `out/<Debug|Release>` is shared by every build directory of that type, so it is
 not cleared when a build directory is deleted or reconfigured with a different
@@ -133,13 +144,16 @@ ctest --test-dir cmake-build-debug --output-on-failure
 Suites: `ParserTest` (markdown conversion), `ProtocolTest` + `EraTest` +
 `HttpStatus` + `VersionLists` (MCP protocol), `HttpPolicy`/`HttpTransport`
 (transport admission and status wiring), `Cache`/`SqliteDb` (storage
-round-trips), `RetryBudget` (retry deadlines), `ConfigTest`/`ConfigTypes`
+round-trips), `FileDumpTest` (the dump directory's reset and write),
+`RetryBudget` (retry deadlines), `ConfigTest`/`ConfigTypes`
 (validation), `IntegrationTest` (the whole server over a socket), and
 `module_firewall` (a separate target, not gtest: it imports every
 module with no include directories and uses them, so a third-party type in an
-interface fails the build). Test files import the modules they name instead of
-including their headers, and link the layer libraries rather than recompiling their
-sources.
+interface fails the build), and `fuzz_html_to_markdown` (also not gtest, and only
+when `-DENABLE_FUZZING=ON`: 30 seconds of libFuzzer against the converter, which
+is a smoke check rather than a hunt — see *Fuzzing the parser*). Test files import
+the modules they name instead of including their headers, and link the layer
+libraries rather than recompiling their sources.
 
 `IntegrationTest` (`tests/integration_tests.cpp`) starts the real `Server` on a
 loopback port the kernel assigned and drives it with JSON-RPC over a socket,
@@ -221,11 +235,112 @@ Without that variable a 64-byte `new int[64]` left reachable exits 0 under
 `-fsanitize=address` — checked, not assumed — so the leak claim in *Handle
 lifecycle* below only holds when LSan is explicitly enabled.
 
+### Fuzzing the parser
+
+`tests/fuzz_html_to_markdown.cpp` is a libFuzzer entry point for
+`convert_html_to_markdown()`. That function is the natural target: `std::string`
+in, `std::string` out, no network, no filesystem, no clock, and every page the
+server serves goes through it.
+
+```bash
+cmake -S . -B cmake-build-debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_FUZZING=ON
+cmake --build cmake-build-debug
+ctest --test-dir cmake-build-debug -R fuzz_html_to_markdown --output-on-failure
+```
+
+`-DENABLE_FUZZING=ON` is Debug-only and Clang-only, and the configure step says
+so rather than building something that cannot find bugs. It puts
+`-fsanitize=fuzzer-no-link,address,undefined` on every target and links the fuzz
+executable with `-fsanitize=fuzzer`. The `no-link` half is what keeps the server,
+the test binary and the firewall building in the same configuration: the coverage
+counters resolve against the runtime without pulling in libFuzzer's `main`.
+
+What a run looks for:
+
+- a crash, a leak at exit, or UB anywhere in the converter, including inside html_md
+  and gumbo. Those are instrumented too, because a parser defect is usually a
+  dependency defect, and instrumenting only the call site leaves the search over
+  the passes blind.
+- a hang: one input over `-timeout`. That is how a quadratic pass across a
+  pathological row surfaces; no hand-written test picks that row.
+- a non-deterministic conversion. The target converts every input twice and compares.
+  MemorySanitizer, the tool that would normally catch a read of uninitialized memory,
+  does not run on this platform, and a scratch buffer left set between calls is
+  exactly what the documented statelessness of the converter rules out.
+
+`fuzz/seeds/` holds six small hand-written pages naming the constructs the passes
+act on: a `<tbody>` table with no `<thead>`, an unterminated `pre`, the div-built
+description list, MediaWiki anchors, the escaped LaTeX fragment. They are seeds,
+not the corpus. The corpus is the `.html` dumps in `out/Debug/files/`, which a
+fresh clone does not have — so the ctest case carries the seeds alone, and a hunt
+passes more. `fuzz/dictionary.txt` gives the mutator the markup vocabulary, so it
+stops rediscovering that `<` begins a tag.
+
+**Argument order matters, and getting it wrong is expensive.** libFuzzer writes
+every new unit into the *first* corpus directory it is handed (measured 2026-12-01:
+given two directories, the first grew from 6 files to 442 while the second did not
+change). So the first argument is always a scratch directory, and the seeds and
+page dumps follow it as read-only inputs. The first version of this passed
+`fuzz/seeds` first: one ten-minute hunt left 1 308 mutated files and 68 MB in the
+source tree, visible only as a `fuzz/` line in `git status`. `fuzz/work/` is the
+scratch directory and is gitignored; the build directory has its own
+(`cmake-build-debug/fuzz-corpus`), which is what the ctest case uses.
+
+A hunt, by hand, with a budget in minutes and the real pages alongside the seeds:
+
+```bash
+mkdir -p fuzz/work
+ASAN_OPTIONS=detect_leaks=1 \
+LSAN_OPTIONS=suppressions=fuzz/leak-suppressions.txt \
+./out/Debug/cppreference-mcp-fuzz fuzz/work fuzz/seeds out/Debug/files \
+    -dict=fuzz/dictionary.txt \
+    -artifact_prefix=cmake-build-debug/fuzz-artifacts/ \
+    -timeout=20 -max_total_time=600 -error_exitcode=1
+```
+
+The ctest case runs the same binary for 30 seconds: enough to show the target builds,
+the corpus loads and the instrumentation is live. It is a smoke check, not a hunt.
+
+Measured baseline, 2026-12-01, this machine and toolchain (Homebrew LLVM 23.1.6,
+arm64, `-O1 -g` with the sanitizers): 600 seconds over `fuzz/seeds` plus two real
+page dumps gave 20 305 runs, 7 638 coverage PCs, and no artifact — no crash, no
+UB, no leak, no hang, no non-determinism. Throughput was about 34 runs per second,
+which is low: the seeds include a 170 KB page and the target converts every input
+twice. A hunt that starts from that baseline is measuring whether *new* code paths
+appear, so compare the PC count rather than the run count.
+
+Turning the switch back off leaves `out/Debug/cppreference-mcp-fuzz` behind: `out/`
+is shared by every build directory of that type and CMake does not clean it. The
+stale binary is not wired into ctest in the shipping configuration, but it is the
+same trap *Build* describes for the rest of `out/<type>`, so delete it.
+
+`fuzz/leak-suppressions.txt` hides one leak that belongs to libFuzzer rather than
+to this code: the RSS watchdog thread is never joined, so 56 bytes are reachable
+at exit in every run. Measured 2026-12-01: without the suppression the target
+exits 1 on a clean corpus; with it, 45 seconds of fuzzing exits 0 and LSan prints
+the suppression as used, which is how the run shows the leak check is live rather
+than switched off.
+
+Triage: the artifact file *is* the reproducer (`cppreference-mcp-fuzz <that-file>`),
+already minimised by the driver. Reproduce it, turn it into a `ParserTest` case
+with the output now expected, then decide whether the repair belongs in a pass
+here or upstream in html_md, where the two known defects already live.
+
+The honest limit: this is not a security boundary. Input comes from
+`en.cppreference.com` over HTTPS, and a failed conversion costs one lookup. What
+fuzzing buys is reach: hand-written documentation HTML at scale takes shapes the
+fetched pages never showed, and the sanitizers are what stands between one of those
+shapes and a dead worker thread.
+
 ## Architecture
 
 Every layer is a named module except the JSON seam inside `server/`, described in
-*Modules* below. Module files are named `cppreference_<module>[_<partition>]`,
-so a partition sits beside its primary interface.
+*Modules* below. A file is named for what it declares: the primary interface takes
+the layer's name (`db.cppm`), a partition takes the type it declares
+(`sqlite_db.cppm`), an implementation unit is `<layer>_impl.cpp` (`db_impl.cpp`).
+Two partitions declare the type that gives their module its name, so their files
+carry both — `client_client.cppm` and `config_config.cppm` — because the primary
+interface owns the short name.
 
 ```text
 src/
@@ -246,18 +361,20 @@ src/
 │                             the only unit that includes httplib.h
 ├── server/
 │   ├── module cppreference.protocol (static library) — the JSON-free vocabulary
-│   │   ├── protocol.cppm        — primary interface
-│   │   ├── era.cppm    — Era: Modern | Legacy | Unknown
+│   │   ├── protocol.cppm          — primary interface
+│   │   ├── era.cppm               — Era: Modern | Legacy | Unknown
 │   │   ├── request_context.cppm
 │   │   │                             RequestContext: mirrored streamable-HTTP
 │   │   │                             headers
 │   │   ├── request_headers.cppm
 │   │   │                             RequestHeaders: the facts the admission
 │   │   │                             rules inspect
-│   │   └── protocol_impl.cpp    — empty; see Modules
+│   │   └── protocol_impl.cpp      — empty; see Modules
 │   ├── protocol.cpp/hpp      — dual-era MCP dispatch and validation   (seam)
 │   ├── protocol_response.hpp — ProtocolResponse: body + era served under (seam)
 │   ├── http_policy.hpp       — transport admission rules, free functions (seam)
+│   ├── file_dump.hpp         — dump directory: queries markdown_path/html_path,
+│   │                           commands reset/write                    (seam)
 │   ├── http_verdict.hpp      — Verdict + the statuses/JSON-RPC code    (seam)
 │   ├── http_transport.cpp/hpp — one JSON-RPC request over HTTP          (seam)
 │   └── server.cpp/hpp        — listener, tool execution, wiring of the rest
@@ -276,28 +393,32 @@ src/
 │   │                             primary; re-exports the section partitions
 │   ├── config_config.cppm
 │   │                             Config: the two constructions, four accessors
-│   ├── cache_config.cppm      — CacheConfig + its defaults
-│   ├── client_config.cppm     — ClientConfig + its defaults
-│   ├── content_config.cppm    — ContentConfig + its default
-│   ├── server_config.cppm     — ServerConfig + its defaults
+│   ├── config_error.cppm
+│   │                             ConfigError: the key the bounds refused
+│   ├── cache_config.cppm         — CacheConfig + its defaults
+│   ├── client_config.cppm        — ClientConfig + its defaults
+│   ├── content_config.cppm       — ContentConfig + its default
+│   ├── server_config.cppm        — ServerConfig + its defaults
 │   ├── application_config.cppm
 │   │                             ApplicationConfig: the four sections
 │   └── config_impl.cpp
 │                             the read and merge, validate(), require_range()
 ├── cache/                    — module cppreference.cache (static library)
 │   ├── cache.cppm
-│   │                             Cache: get() query, put() command; one type,
-│   │                             so the primary holds it with no partitions
+│   │                             Cache: get() query, put() command, plus
+│   │                             the format-version gate in its constructor
 │   └── cache_impl.cpp
-│                             ~Cache() lives here, where SqliteDb is complete
+│                             ~Cache() and ensure_format_version() live here,
+│                             where SqliteDb is complete
 └── db/                       — module cppreference.db (static library)
     ├── db.cppm
     │                             primary; imports :statement_guard without
     │                             re-exporting it
     ├── sqlite_db.cppm
-    │                             SqliteDb: queries get/size_bytes/row_count,
-    │                             commands put/evict_expired/evict_oldest, every
-    │                             sqlite pointer behind impl
+    │                             SqliteDb: queries get/size_bytes/row_count
+    │                             and get_meta; commands put/put_meta/clear/
+    │                             vacuum/evict_expired/evict_oldest; every sqlite
+    │                             pointer behind impl
     ├── sqlite_error.cppm
     │                             SqliteError: operation, code, sqlite text
     ├── statement_guard.cppm
@@ -309,11 +430,11 @@ src/
 One type per partition or header, named for the type. Types that used to share a
 header with their users (`Era`, `RequestContext`, `ProtocolResponse`, `Verdict`,
 `RequestHeaders`, the five config sections, `Section`, `SqliteError`,
-`StatementGuard`, `RetryBudget`) are each a file of their own, and each still
-compiles on its own. Two qualifiers: the config section partitions import the
-`configuration` module, because describing a binding means naming that library's
-field descriptor; and any partition whose interface names a third-party type
-compiles only with that dependency built.
+`ConfigError`, `StatementGuard`, `RetryBudget`) are each a file of their own, and
+each still compiles on its own. Two qualifiers: the config section partitions
+import the `configuration` module, because describing a binding means naming that
+library's field descriptor; and any partition whose interface names a third-party
+type compiles only with that dependency built.
 
 Four deliberate exceptions to the shape above: `Preparation` stays a local struct
 inside `SqliteDb::impl::init()`, because nothing outside that function can name
@@ -398,7 +519,10 @@ the layer is the unit of both packaging and build order.
   across a module boundary and `Server` holds `Config`, `Client` and `Cache` by
   value. That is the same pattern the config section types use for the
   dependency, and it needs the providing library linked by every target that
-  includes those headers.
+  includes those headers. `file_dump.hpp` is a header of free functions beside
+  `http_policy.hpp` for a different reason: the file system is the seam, and the
+  suite's `FileDumpTest` drives the reset and the write against a temporary
+  directory with no server, no socket and no page.
 - **The seam is JSON, and it is deliberate.** `Protocol`, `ProtocolResponse`,
   `Verdict` and the transport each carry a `nlohmann::json` through a signature.
   They stay header-based until a firewall over the JSON is designed the way the
@@ -661,22 +785,33 @@ repository.
 
 ### Checking the generated markdown
 
-`dump_files` writes each converted page to `files/` **beside the executable** —
-`<title>.md` and `<title>.html`. Those files are the evidence that the converter
-is producing valid markdown, so they are linted, not deleted. They never enter
-the repository: `.gitignore` names the directory and both extensions.
+`dump_files` writes each page the server answers to `files/` **beside the
+executable** — `<title>.md`, plus `<title>.html` when the page was fetched. Those
+files are the evidence that the converter is producing valid markdown: they are
+linted, and they never enter the repository, because `.gitignore` names the
+directory and both extensions.
+
+**The directory describes one run.** `Server::run()` empties it when
+`dump_files` is on, before the listener starts, so the dump of a page is always
+the output of the build that is running. Nothing else would ever replace those
+files: a page served from the cache is not converted again, so without the reset
+`files/` would hold current output beside dumps written by builds that no longer
+exist, with nothing to tell them apart. Measured 2026-12-01, before the reset:
+one stale batch in `out/Debug/files` produced 881 findings while the four dumps
+that build had written were clean. `file_dump::reset()` in
+`src/server/file_dump.hpp` does the work — a command, so it returns nothing and
+throws `file_dump::FileDumpError` with the path it could not clear or write; the
+log line names a dump through the `markdown_path()` query beside it, not through
+a value the write handed back. `file_dump::write()` writes the pair, and a cache
+hit says so — the store holds the converted markdown, not the page, so that dump
+has no `.html` and its log line says `cache hit; no .html` rather than looking
+like a half-finished write.
 
 Measured 2026-12-01 on seven real pages converted offline from saved HTML —
 `std::span`, `std::vector`, `std::jthread`, `std::format`'s `format`, `to_string`,
 `std::atomic` and `std::experimental::ranges::sort` — **zero findings** under
 `.markdownlint.dumps.json`. That corpus is what the rules were tuned against, so
 re-run the check after any change to the passes.
-
-The file a dump was written from is the one to lint. A `.md` left in `files/`
-from an earlier build is stale evidence, not a finding: the cache stores the
-converted markdown, so a page served from cache keeps the dump its old build
-wrote. Re-convert its saved `.html` offline, or delete the cache row and look it
-up again, before reading a finding there as a defect in the current passes.
 
 ```bash
 cd out/Debug && ./cppreference-mcp &
@@ -692,6 +827,11 @@ pkill -f 'out/Debug/cppreference-mcp'
 markdownlint --config .markdownlint.dumps.json 'out/Debug/files/*.md' 2>&1
 ```
 
+The one case the reset cannot cover is a server that was already running when the
+passes changed: it keeps the directory it cleared at its own start until it is
+restarted. Restart before reading a finding there as a defect in the current
+passes.
+
 `markdownlint` writes its findings to **stderr** and leaves stdout empty, so
 piping it to `wc -l` reports zero on a run that found hundreds. Redirect `2>&1`
 when counting — the same trap as `ctest` exiting 0 with nothing registered.
@@ -703,10 +843,11 @@ slow way here:
   runs every call and only the page fetch is cached, so a warm call is cheap but
   not free. Nothing else in the design needs the network, and the test suite
   uses a mock for that reason.
-- The cache stores the converted markdown, not the HTML, so a dump cannot be
-  re-rendered offline. The validity passes are markdown-to-markdown, though, so
-  **a change to them is verified against the dumps already on disk** before any
-  request is spent on a new one.
+- The cache stores the converted markdown, not the HTML, so a cached row cannot
+  be re-rendered — the `.html` dump written beside the `.md` is what makes an
+  offline re-conversion possible. The validity passes are markdown-to-markdown,
+  though, so **a change to them is verified against the dumps already on disk**
+  before any request is spent on a new one.
 
 ### Key Design Decisions
 
@@ -753,11 +894,12 @@ slow way here:
 - **Counted once, not looped**: `rows_to_evict = min(rows, ceil(overage /
   avg_row_bytes) + 1 + rows / 10)`, with `avg_row_bytes = max(used / rows, 1)`.
   The previous shape deleted one row and re-read the size in a loop, and since
-  `size_bytes()` is the file and `DELETE` does not shrink a file, an exhausted
-  table left it spinning forever without reclaiming anything.
-- **Empty-but-large store**: if `rows == 0` the pass returns. Pages that are
-  free but still allocated to the file are a `VACUUM` question, not one to make
-  mid-request.
+  `size_bytes()` is `page_count * page_size` and a `DELETE` only moves pages to
+  the freelist, an exhausted table left it spinning forever without reclaiming
+  anything.
+- **Empty-but-large store**: if `rows == 0` the pass returns. Pages that are free
+  but still counted by `page_count` are a `VACUUM` question, not one to make
+  mid-request — which is why the version-mismatch clear vacuums at startup.
 - **TTL expiration**: `evict_expired()` also runs every `evict_check_interval`
   `get()` calls (default 50) via an atomic counter; a zero interval is clamped
   to 1 rather than becoming a division by zero.
@@ -836,6 +978,14 @@ exist too; only the location `main` searches falls back.
 }
 ```
 
+- The document above is the **shipped `config.json`**, and it raises three values
+  above what the section structs default to: `default_ttl_seconds` is 86400 here
+  against a default of 300, `timeout_seconds` is 30 against 10, and `dump_files`
+  is `true` against `false` — a developer checkout wants a warm cache, a patient
+  client and a page it can read. Every other key here equals its default.
+  `README.md` carries the full table of keys, defaults and accepted ranges; this
+  file keeps the reasons, starting with why a default lives on the struct rather
+  than in a table.
 - A **relative path** named in the file — `cache.path`, and the `files/`
   directory `dump_files` writes to — resolves against the executable's
   directory, not the working directory. Same rule as above: honouring a working
@@ -853,8 +1003,9 @@ exist too; only the location `main` searches falls back.
   implementation unit, next to `require_range()`. They describe what a *file* may
   say, not what the struct holds, so the two are deliberately apart: the struct
   answers "what happens when the key is absent", the bounds answer "what may the
-  key say". Each message carries the full key path, so the operator learns which
-  line of the file to look at.
+  key say". A value outside its bounds throws `ConfigError`, whose message carries
+  the full key path and whose `key()` names the same path without reading it out
+  of a string, so the operator learns which line of the file to look at.
 - `Config()` runs the same `validate()` over the structs' own values, so a
   default that drifted out of its range fails at startup, and in the suite, not
   only when a file happens to name that key. This is runtime rather than the
@@ -877,8 +1028,10 @@ exist too; only the location `main` searches falls back.
 - `http_port` carries JSON-RPC over POST `/` and must be 1024..65535. The
   stdio transport has been removed: port 0, which used to select it, is
   rejected, and `Server::run()` is HTTP-only.
-- `dump_files` → saves parsed `.md` and raw `.html` to the `files/`
-  directory
+- `dump_files` → writes each answered page as `<title>.md` (and `<title>.html`
+  when the page was fetched) to the `files/` directory beside the executable, and
+  empties that directory at start-up, so it describes one run — see *Checking the
+  generated markdown*
 
 ### The configuration dependency
 
@@ -938,11 +1091,47 @@ CREATE TABLE IF NOT EXISTS cache (
     content TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 ```
 
 - `key`: `page:<title>` (e.g., `page:cpp/container/vector`)
 - `content`: Parsed markdown
 - `expires_at`: Unix timestamp (seconds)
+
+### The cache is versioned, because it holds converter output
+
+`meta.converter_format_version` records which build wrote the rows. The store does
+not hold pages, it holds what a particular converter made of them, so a row from
+an older build is not old data — it is output this build would no longer produce,
+and a client cannot tell it from a fresh answer. `Cache`'s constructor compares
+the recorded version with `cache::converter_format_version` and clears the rows
+on a mismatch; a store with no recorded version is treated the same way, since
+that is the shape of every file written before the check existed. `clear()` drops
+`cache` and leaves `meta` alone, so the next start does not clear again.
+
+Clearing is followed by one `vacuum()`, and that is not tidiness: a `DELETE` moves
+pages to the freelist and leaves `page_count` alone, and `size_bytes()` is
+`page_count * page_size` — the number every write is measured against. An
+emptied-but-unreclaimed store therefore reads as full to every later write, which
+evicts the rows written after it, for as long as their TTL lasts. Measured
+2026-12-01 in WAL mode on the schema above: 100 rows of 20 KB gave 503 pages and
+2 060 288 bytes; `DELETE FROM cache` changed neither; `VACUUM` gave 3 pages and
+12 288 bytes. The reclaim is a start-up act, which is where `ensure_format_version()`
+runs; `enforce_size_limit()` still declines to vacuum mid-request, and an
+empty-but-large store is its documented early return.
+
+`Cache::cleared_on_open()` reports whether this open cleared the store, and
+`Server::run()` logs it, because a run of cache misses that nobody logged reads
+as a broken cache rather than as a build that replaced the rows' output.
+
+The discipline is one line: **a change to a parser pass bumps
+`cache::converter_format_version`.** Forgetting it is invisible for a day and
+then wrong — the old rows survive until their TTL expires and read as current
+answers in between.
 
 ### Handle lifecycle
 
@@ -964,22 +1153,56 @@ Two rules keep the SQLite layer honest, both of them learned the hard way:
 
 ### Command Query Separation
 
-`SqliteDb` and `Cache` are split by whether they answer or act, and the split is
-visible in the signatures rather than in a comment:
+The rule for the whole project, not only the storage layer: **a method either
+answers or acts, and its signature says which.** Every layer follows it, and the
+two seam helpers beside `server/` do too.
 
-- **Queries** return a value and change nothing: `get()` →
-  `std::optional<std::string>`, `size_bytes()` and `row_count()` → `size_t`.
-- **Commands** act and return nothing: `put()`, `evict_expired()`,
-  `evict_oldest()`, `Cache::put()` are all `void`.
-- **Failure is an exception**, `db::SqliteError`, carrying the operation name, the
-  sqlite3 result code and sqlite3's own message. Nothing returns `bool` any more,
-  so there is no return value to drop on the floor — which is precisely how the
-  `get()` reset-before-read bug survived: every caller was content that nothing
-  crashed.
+- **Queries** return a value and change nothing: `SqliteDb::get()` and
+  `get_meta()` → `std::optional<std::string>`, `size_bytes()` and
+  `row_count()` → `size_t`, `Client::search()` and `get_page_html()` →
+  `std::optional`, `RetryBudget::has_room_for()` → `bool`,
+  `file_dump::markdown_path()` → `std::filesystem::path`.
+- **Commands** act and return nothing: `put()`, `put_meta()`, `clear()`,
+  `evict_expired()`, `evict_oldest()`, `Cache::put()`, `file_dump::reset()`,
+  `file_dump::write()`, `Server::run()`, `Server::shutdown()` are all `void`.
+  A count or a path that exists only for a log line comes from a query instead —
+  `reset()` used to return how many entries it removed, and that is exactly the
+  value a caller can ignore while reading the write as a success.
+- **A command's failure is a custom exception, from this project.**
+  `db::SqliteError` (operation, sqlite3 result code, sqlite3's own message),
+  `config::ConfigError` (the key path, plus the sentence the bound wrote),
+  `file_dump::FileDumpError` (operation and path). Each derives from
+  `std::runtime_error`, so `main()`'s one handler still ends startup for all of
+  them. Nothing throws bare `std::runtime_error` or `std::invalid_argument`: a
+  caller who wants to distinguish a bad port from a closed socket should not have
+  to read a string to do it.
+- **Nothing returns `bool` to mean failure.** That is precisely how the `get()`
+  reset-before-read bug survived: every caller was content that nothing crashed.
 - **Absence is not failure.** A key that is missing or expired answers
   `std::nullopt`; only an operation that could not run throws. Conflating them
   would make the server unable to tell a cache miss from a broken store, and it
   would turn every miss into an exception on a path that runs for all traffic.
+- **One exception is outside the rule, deliberately.** The reading failures
+  reported by the configuration dependency arrive as `configuration::error`, that
+  library's own type. Wrapping it would discard the key path it already names, so
+  the boundary stays as it is: `ConfigError` for what this project's bounds refuse,
+  `configuration::error` for what the file itself is not.
+- **A command states its precondition when it can do damage.**
+  `file_dump::reset()` is the only function here that deletes a tree, so it
+  refuses an argument with no absolute path, and a final component that is a
+  symbolic link or a non-directory, throwing `FileDumpError` rather than guessing.
+  Both cases are reachable: `resolve_data_path()` falls back to a
+  working-directory-relative path when the platform cannot report where the
+  executable lives, and an operator who symlinks `files/` at a scratch volume
+  would otherwise find the link replaced by a plain directory. Measured
+  2026-12-01: `remove_all` on a symlink-to-directory unlinks the link (returns 1)
+  and leaves the target, so that failure is silent.
+- **One failure is swallowed, and the reason is written down.**
+  `Cache::ensure_format_version()` ignores a `vacuum()` that could not run: the
+  store is correct without the reclaim, and a `Cache` that refused to construct
+  over a file-size optimization would stop the server for something that changes
+  no answer. It is the only empty `catch` in `src/`; every other failure
+  propagates to the boundary, where `Server` decides what it is worth.
 - **`Server` owns the policy at the boundary.** A failed cache *read* is logged
   and treated as a miss — the page is one network round trip away. A failed cache
   *write* is logged and the parsed content is served anyway: the request
