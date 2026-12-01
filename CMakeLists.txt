@@ -106,6 +106,55 @@ if(ENABLE_SANITIZERS AND CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -g")
 endif()
 
+# Fuzzing support: an opt-in Debug configuration that builds
+# tests/fuzz_html_to_markdown.cpp into an executable libFuzzer drives directly.
+#
+# Three flag sets, three jobs:
+#
+#   - `fuzzer-no-link` on the compile side gives every basic block a coverage
+#     counter, which is what lets the fuzzer keep the inputs that reach new code.
+#     It has to reach the libraries and not just the target: instrumented only at
+#     the call site, the search over the converter's own passes is blind.
+#   - the same flag on the link side resolves those counters against the coverage
+#     runtime without pulling in libFuzzer's `main`. That is what keeps
+#     cppreference-mcp, the test binary and the firewall linkable in this
+#     configuration, so one switch does not cost the other targets.
+#   - the fuzz target itself links plain `fuzzer`, which adds the driver.
+#
+# The sanitizers ride along for the same reason they do in ENABLE_SANITIZERS: a
+# guided-but-unchecked parser only reports the bugs that already crash.
+option(ENABLE_FUZZING "Build the libFuzzer target for the parser" OFF)
+
+if(ENABLE_FUZZING)
+    if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+        message(FATAL_ERROR
+            "ENABLE_FUZZING is a Debug configuration: it needs the debug "
+            "instrumentation and unoptimised libraries, and a Release build "
+            "hides the very paths a sanitizer would report. Configure the Debug "
+            "directory with -DCMAKE_BUILD_TYPE=Debug -DENABLE_FUZZING=ON.")
+    endif()
+
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR
+            "ENABLE_FUZZING needs Clang: libFuzzer ships with it, and GCC has no "
+            "-fsanitize=fuzzer. The compiler this directory chose is "
+            "${CMAKE_CXX_COMPILER_ID}.")
+    endif()
+
+    message(STATUS "Enabling the fuzzing configuration: coverage counters + ASan + UBSan")
+
+    set(FUZZING_COMPILE_FLAGS
+        "-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer")
+    set(FUZZING_LINK_FLAGS "-fsanitize=fuzzer-no-link,address,undefined")
+
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${FUZZING_COMPILE_FLAGS}")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${FUZZING_COMPILE_FLAGS}")
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${FUZZING_LINK_FLAGS}")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${FUZZING_LINK_FLAGS}")
+    set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O1 -g")
+    set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O1 -g")
+endif()
+
 # Output directory: out/<Debug|Release>/
 set(BUILD_TYPE "${CMAKE_BUILD_TYPE}")
 if(CMAKE_CONFIGURATION_TYPES)
@@ -457,7 +506,6 @@ add_executable(cppreference-mcp
         src/server/protocol.hpp
         src/server/protocol_response.hpp
         src/server/http_policy.hpp
-        src/server/file_dump.hpp
         src/server/http_verdict.hpp
         src/server/http_transport.cpp
         src/server/http_transport.hpp
@@ -656,4 +704,73 @@ if(BUILD_TESTS)
     # or `cmake --build` under coverage fails before ctest can run it.
     cppreference_cover_link(cppreference-mcp-firewall)
     add_test(NAME module_firewall COMMAND cppreference-mcp-firewall)
+endif()
+
+# The fuzz target. Its own opt-in rather than part of BUILD_TESTS: it imports
+# cppreference.parser, needs no test framework, and the hunt is a separate activity
+# from the suite. It is a module consumer, so it links the layer libraries the same
+# way the firewall target does and gets no include directory to converter.hpp or
+# gumbo with -- the bug it reports has to be reachable through the shipped interface.
+if(ENABLE_FUZZING)
+    enable_testing()
+
+    # Where libFuzzer writes the input that broke something. Under the build
+    # directory, so it is ignored by git with the rest of the tree rather than
+    # left in the source.
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/fuzz-artifacts")
+
+    # libFuzzer writes every new unit into the FIRST corpus directory it is given
+    # (measured 2026-12-01: with two directories, the first grew from 6 files to 442
+    # and the second did not change). So the working corpus is a scratch directory in
+    # the build tree, and fuzz/seeds follows it as a read-only seed source. Pointing
+    # the first argument at the source tree instead commits 68 MB of mutated HTML to
+    # git status -- which is exactly what the first version of this did, and why the
+    # order is written down rather than left to the reader.
+    #
+    # The working corpus accumulates between runs, which is the point: coverage units
+    # found last week are still there today. Delete the directory to start fresh.
+    set(FUZZ_WORK_CORPUS "${CMAKE_BINARY_DIR}/fuzz-corpus")
+    file(MAKE_DIRECTORY "${FUZZ_WORK_CORPUS}")
+
+    add_executable(cppreference-mcp-fuzz
+        tests/fuzz_html_to_markdown.cpp
+    )
+    target_link_libraries(cppreference-mcp-fuzz PRIVATE
+        cppreference_parser
+    )
+    # The driver, on top of the coverage and sanitizer flags the whole
+    # configuration already carries.
+    target_link_options(cppreference-mcp-fuzz PRIVATE -fsanitize=fuzzer)
+
+    # A 30-second sweep as a test case: enough to prove the target builds, the
+    # corpus loads, the instrumentation is live and nothing trivial breaks, and
+    # small enough that the suite does not start getting skipped. It is a smoke
+    # check, not a hunt -- a hunt is the same binary by hand with a budget in
+    # minutes. See AGENTS.md, *Fuzzing the parser*.
+    add_test(NAME fuzz_html_to_markdown
+             COMMAND cppreference-mcp-fuzz
+                     "${FUZZ_WORK_CORPUS}"
+                     "${CMAKE_SOURCE_DIR}/fuzz/seeds"
+                     -dict=${CMAKE_SOURCE_DIR}/fuzz/dictionary.txt
+                     -artifact_prefix=${CMAKE_BINARY_DIR}/fuzz-artifacts/
+                     -timeout=15
+                     -max_total_time=30
+                     -error_exitcode=1
+             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    # Leak detection on, with the driver's own watchdog thread suppressed: without
+    # that, every run reports 56 bytes of libFuzzer as a leak before the code under
+    # test has done anything wrong. Measured 2026-12-01: without the suppression the
+    # target exits 1 on a clean corpus; with it, 45 seconds of fuzzing exit 0 and the
+    # suppression is printed as used, which is how the run shows the check is live
+    # rather than switched off.
+    #
+    # Relative paths, because the test's working directory is the source root and
+    # ctest splits ENVIRONMENT on whitespace: an absolute path here breaks on the
+    # space in this volume's name, and ASan then refuses the value ("expected '=' in
+    # LSAN_OPTIONS") before the target runs at all. Command arguments do not need
+    # this -- CTest quotes them.
+    set_tests_properties(fuzz_html_to_markdown PROPERTIES
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1;LSAN_OPTIONS=suppressions=fuzz/leak-suppressions.txt"
+        TIMEOUT 180)
 endif()

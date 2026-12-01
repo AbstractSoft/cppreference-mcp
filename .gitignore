@@ -52,3 +52,14 @@ files/
 *.log
 *.html
 *.md
+
+# The fuzz seed corpus is HTML, but it is source rather than output: hand-written
+# pages naming the constructs the parser passes act on. The rule above exists for
+# the page dumps, and git honours the last matching pattern, so the seeds are
+# re-armed here.
+!fuzz/seeds/*.html
+
+# A manual hunt's working corpus. libFuzzer writes every new unit into the first
+# corpus directory it is handed, so this is where that accumulates -- never inside
+# fuzz/seeds, which stays six files and reviewable in a diff.
+fuzz/work/

@@ -1,0 +1,11 @@
+<h3>Example</h3>
+<pre class="deCpp">
+#include &lt;vector&gt;
+#include &lt;iostream&gt;
+
+int main() {
+    std::vector&lt;int&gt; v{3, 1, 2};
+    auto f = [](int a, int b) { return (a | b) &amp; (a ^ b); };
+    std::cout &lt;&lt; f(1, 2) &lt;&lt; '\n';
+}
+</pre>

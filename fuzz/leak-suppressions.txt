@@ -1,0 +1,9 @@
+# LeakSanitizer suppressions for the fuzz target.
+#
+# libFuzzer starts a thread to watch resident memory and never joins it, so that
+# allocation is still reachable at exit and ASan reports 56 bytes as a leak in
+# every run, before the code under test does anything wrong. It is silenced here
+# rather than by turning leak detection off: a leak in one of the parser passes is
+# exactly what a long hunt is worth finding.
+leak:fuzzer::StartRssThread
+leak:fuzzer::ThreadProxy
