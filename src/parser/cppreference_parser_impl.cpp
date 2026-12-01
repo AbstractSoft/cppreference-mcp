@@ -27,12 +27,12 @@ module;
 #include "converter.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <cstddef>
-#include <cstring>
+#include <array>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 module cppreference.parser;
@@ -61,17 +61,28 @@ namespace cppreference::parser
 
     static std::string trim_string(const std::string& str)
     {
-        auto start = str.find_first_not_of(" \t\n\r\xc2\xa0");
-        if (start == std::string::npos) { return {}; }
-        auto end = str.find_last_not_of(" \t\n\r\xc2\xa0");
+        const auto start = str.find_first_not_of(" \t\n\r\xc2\xa0");
+
+        if (start == std::string::npos)
+        {
+            return {};
+        }
+
+        const auto end = str.find_last_not_of(" \t\n\r\xc2\xa0");
+
         return str.substr(start, end - start + 1);
     }
 
     static std::string to_lower(const std::string& str)
     {
         std::string result = str;
-        std::transform(result.begin(), result.end(), result.begin(),
-                      [](unsigned char chr) { return std::tolower(chr); });
+
+        std::ranges::transform(result, result.begin(),
+                               [](const unsigned char chr)
+                               {
+                                   return std::tolower(chr);
+                               });
+
         return result;
     }
 
@@ -163,135 +174,179 @@ namespace cppreference::parser
         return result;
     }
 
-    std::string fix_mathjax(const std::string& input)
+    namespace
     {
-        std::string result = input;
+        // The escaped LaTeX that cppreference leaves in the markdown: the \( \)
+        // wrapper with its backslashes doubled by the HTML pass, and the
+        // \scriptsize prefix the MathJax helper puts on the opening one.
+        //
+        // Spelled once, in one syntax, because the body below repeated them: the
+        // opening fragment was written out three times, the closing wrapper four,
+        // and that wrapper's length five times as the literal 3 -- once as
+        // `end + 3`, once as `end - pos + 4`, which is the same three plus a
+        // separator nobody said out loud.
+        constexpr std::string_view latex_open = R"(\\()";
+        constexpr std::string_view latex_close = R"(\\))";
+        constexpr std::string_view latex_scriptsize = R"(\\(\\scriptsize)";
 
-        // Split into lines for processing
+        // The alphabet of a LaTeX fragment: the letters of \scriptsize, \cdot and
+        // \log, the O and N of a complexity class, digits, and the punctuation
+        // between them. A line whose every character is in here carries no prose of
+        // its own. The test was a chain of 30 comparisons in which 't' appeared twice.
+        constexpr std::string_view latex_alphabet = R"(\()scriptsize ON^.lo-0123456789)";
+    } // namespace
+
+    static std::vector<std::string> split_lines(const std::string& text)
+    {
         std::vector<std::string> lines;
-        std::istringstream stream(result);
+        std::istringstream stream(text);
         std::string line;
+
         while (std::getline(stream, line))
         {
             lines.push_back(line);
         }
 
-        // Remove lines that contain only escaped LaTeX (\\(\\scriptsize ...\\))
-        std::vector<std::string> cleaned_lines;
-        for (const auto& text_line : lines)
+        return lines;
+    }
+
+    static std::string join_lines(const std::vector<std::string>& lines)
+    {
+        std::string text;
+
+        for (size_t i = 0; i < lines.size(); ++i)
         {
-            std::string trimmed = trim_string(text_line);
-            // Skip lines that are ONLY escaped LaTeX
-            if (trimmed.find("\\\\(\\\\scriptsize") != std::string::npos &&
-                trimmed.find("\\\\)") != std::string::npos &&
-                trimmed.find(" ") == std::string::npos)
+            text += lines[i];
+
+            if (i + 1 < lines.size())
             {
-                continue;
+                text += "\n";
             }
-            // Skip lines that are ONLY escaped LaTeX with spaces
-            if (trimmed.find("\\\\(\\\\scriptsize") != std::string::npos &&
-                trimmed.find("\\\\)") != std::string::npos)
-            {
-                // Check if line is mostly LaTeX
-                size_t latex_count = 0;
-                size_t total_chars = 0;
-                for (char chr : trimmed)
-                {
-                    if (chr == '\\' || chr == '(' || chr == ')' || chr == 's' || chr == 'c' || chr == 'r' ||
-                        chr == 'i' || chr == 'p' || chr == 't' || chr == 'z' || chr == 'e' || chr == ' ' ||
-                        chr == 'O' || chr == 'N' || chr == '^' || chr == '.' || chr == 'l' || chr == 'o' ||
-                        chr == '-' || chr == '2' || chr == '1' || chr == '3' || chr == '4' || chr == '5' ||
-                        chr == '6' || chr == '7' || chr == '8' || chr == '9' || chr == '0' || chr == 't')
-                    {
-                        latex_count++;
-                    }
-                    else if (chr != ' ')
-                    {
-                        total_chars++;
-                    }
-                }
-                if (latex_count > 0 && total_chars == 0) { continue; }
-            }
-            cleaned_lines.push_back(text_line);
         }
 
-        // Now fix inline LaTeX patterns
-        std::vector<std::string> final_lines;
-        for (const auto& text_line : cleaned_lines)
+        return text;
+    }
+
+    // Erase every occurrence of needle. The two standalone wrappers each carried
+    // their own find/erase loop, identical except for what they searched for.
+    static void erase_all(std::string& text, const std::string_view needle)
+    {
+        for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle))
+        {
+            text.erase(pos, needle.size());
+        }
+    }
+
+    // True when a line is nothing but an escaped LaTeX fragment, which is the one
+    // case the pass deletes outright rather than strips: the rendered text the
+    // reader wants stands on another line.
+    //
+    // Two shapes qualify, and both were written out before with the same two
+    // containment tests above them -- a fragment with no spaces at all, or one with
+    // spaces but no character outside the LaTeX alphabet.
+    static bool is_only_latex(const std::string& line)
+    {
+        if (line.find(latex_scriptsize) == std::string::npos ||
+            line.find(latex_close) == std::string::npos)
+        {
+            return false;
+        }
+
+        if (line.find(' ') == std::string::npos)
+        {
+            return true;
+        }
+
+        return std::all_of(line.begin(), line.end(), [](const char chr)
+        {
+            return latex_alphabet.find(chr) != std::string_view::npos;
+        });
+    }
+
+    std::string fix_mathjax(const std::string& input)
+    {
+        std::vector<std::string> kept;
+
+        for (const auto& line : split_lines(input))
+        {
+            if (!is_only_latex(trim_string(line)))
+            {
+                kept.push_back(line);
+            }
+        }
+
+        std::vector<std::string> stripped;
+
+        for (const auto& text_line : kept)
         {
             std::string line = text_line;
-            // Remove \\(\\scriptsize ...\\) patterns but keep text immediately after \\)
+
+            // Remove the \( \scriptsize ... \) span and keep whatever text follows
+            // the closing wrapper.
             size_t pos = 0;
-            while ((pos = line.find("\\\\(\\\\scriptsize", pos)) != std::string::npos)
+            while ((pos = line.find(latex_scriptsize, pos)) != std::string::npos)
             {
-                size_t end = line.find("\\\\)", pos + 2);
-                if (end != std::string::npos)
+                const size_t end = line.find(latex_close, pos + latex_scriptsize.size());
+
+                if (end == std::string::npos)
                 {
-                    // Check if there's text immediately after \\)
-                    size_t after_end = end + 3;
-                    if (after_end < line.size() && line[after_end] != ' ' && line[after_end] != '\n')
-                    {
-                        // Keep the text after \\), only remove the LaTeX
-                        line.erase(pos, end - pos + 3);
-                        pos = end - 3;
-                    }
-                    else
-                    {
-                        line.erase(pos, end - pos + 4);
-                    }
+                    // Unterminated: leave the fragment and step past its opening.
+                    pos += 2;
+                    continue;
+                }
+
+                const size_t after = end + latex_close.size();
+
+                if (after < line.size() && line[after] != ' ' && line[after] != '\n')
+                {
+                    // The rendered text butts against the wrapper with no separator,
+                    // so only the LaTeX span goes. The scan resumes where the
+                    // original resumed it -- past the erased span, into the text
+                    // that follows it.
+                    line.erase(pos, end - pos + latex_close.size());
+                    pos = end - latex_close.size();
                 }
                 else
                 {
-                    pos += 2;
+                    // Here the single separator after the wrapper goes with it.
+                    line.erase(pos, end - pos + latex_close.size() + 1);
                 }
             }
-            // Remove standalone \\( and \\)
-            while ((pos = line.find("\\\\(")) != std::string::npos)
-            {
-                line.erase(pos, 3);
-            }
-            while ((pos = line.find("\\\\)")) != std::string::npos)
-            {
-                line.erase(pos, 3);
-            }
-            final_lines.push_back(line);
+
+            erase_all(line, latex_open);
+            erase_all(line, latex_close);
+            stripped.push_back(std::move(line));
         }
 
-        // Join lines that are split due to LaTeX removal (e.g., "O(N2" + ")")
-        std::vector<std::string> joined_lines;
-        for (size_t i = 0; i < final_lines.size(); i++)
+        // Rejoin a line that LaTeX removal cut in half: a fragment whose rendered
+        // text ended on a digit or operator can leave its closing parenthesis
+        // stranded on the next line.
+        std::vector<std::string> joined;
+
+        for (size_t i = 0; i < stripped.size(); ++i)
         {
-            std::string line = final_lines[i];
-            std::string trimmed = trim_string(line);
-            
-            // If line ends with incomplete expression (digit, letter, operator) and next line starts with closing paren
-            if (i + 1 < final_lines.size() && !trimmed.empty())
+            std::string line = stripped[i];
+            const std::string trimmed = trim_string(line);
+
+            if (i + 1 < stripped.size() && !trimmed.empty())
             {
-                char last_char = trimmed.back();
-                std::string next_trimmed = trim_string(final_lines[i + 1]);
-                if ((std::isdigit(static_cast<unsigned char>(last_char)) || 
+                const char last_char = trimmed.back();
+                const std::string next_trimmed = trim_string(stripped[i + 1]);
+
+                if ((std::isdigit(static_cast<unsigned char>(last_char)) ||
                      std::isalpha(static_cast<unsigned char>(last_char)) ||
                      last_char == '^' || last_char == '(' || last_char == '.') &&
                     !next_trimmed.empty() && next_trimmed[0] == ')')
                 {
-                    // Join this line with the next
                     line += next_trimmed;
-                    i++; // Skip next line
+                    ++i;
                 }
             }
-            joined_lines.push_back(line);
-        }
-        final_lines = std::move(joined_lines);
 
-        // Rejoin
-        std::string output;
-        for (size_t i = 0; i < final_lines.size(); i++)
-        {
-            output += final_lines[i];
-            if (i < final_lines.size() - 1) { output += "\n"; }
+            joined.push_back(std::move(line));
         }
 
-        return output;
+        return join_lines(joined);
     }
 
     static bool is_nav_heading(const std::string& line)
@@ -317,57 +372,89 @@ namespace cppreference::parser
             "Create account", "Log in", "Page", "Discussion",
             "Read", "View source", "View history"
         };
+
         for (const auto* item : nav_items)
         {
-            auto item_len = strlen(item);
+            const auto item_len = strlen(item);
             // Direct match: "- Support us"
             if (line.compare(2, item_len, item) == 0) { return true; }
             // Markdown link: "- [Support us](<...>)"
             if (line.size() >= 2 + item_len + 2 && line[2] == '[' &&
-                line.compare(3, item_len, item) == 0 && line[3 + item_len] == ']') { return true; }
+                line.compare(3, item_len, item) == 0 && line[3 + item_len] == ']')
+            {
+                return true;
+            }
         }
         return false;
     }
 
     static bool is_nav_table_row(const std::string& line)
     {
-        if (line.size() < 4 || line[0] != '|' || line[1] != ' ') { return false; }
-        auto bracket = line.find("[", 2);
-        if (bracket == std::string::npos) { return false; }
-        auto paren = line.find("(", bracket);
-        if (paren == std::string::npos) { return false; }
-        std::string text = line.substr(bracket + 1, paren - bracket - 1);
+        if (line.size() < 4 || line[0] != '|' || line[1] != ' ')
+        {
+            return false;
+        }
+
+        const auto bracket = line.find('[', 2);
+
+        if (bracket == std::string::npos)
+        {
+            return false;
+        }
+
+        const auto paren = line.find('(', bracket);
+
+        if (paren == std::string::npos)
+        {
+            return false;
+        }
+
+        const std::string text = line.substr(bracket + 1, paren - bracket - 1);
+
         return text == "cppreference.com" ||
-               text.starts_with("cpp/") ||
-               text.starts_with("Cppreference:") ||
-               text == "Containers library" || text == "Sequence";
+            text.starts_with("cpp/") ||
+            text.starts_with("Cppreference:") ||
+            text == "Containers library" || text == "Sequence";
     }
 
     static bool is_noise_line(const std::string& line)
     {
-        if (line.find("In other languages") != std::string::npos) { return true; }
-        if (line.find("[Categories]") != std::string::npos) { return true; }
-        if (line.find("[[edit]]") != std::string::npos) { return true; }
-        if (line.find("From cppreference.com") != std::string::npos) { return true; }
-        if (line.find("[]()#") != std::string::npos) { return true; }
-        if (line == "#") { return true; }
+        // Substrings that only ever appear in page furniture: the language sidebar,
+        // the category box, the edit links. Seven of this function's tests were the
+        // same `find(fragment) != npos` shape; they are one any_of over a table.
+        static constexpr std::array<std::string_view, 7> noise_fragments = {
+            "In other languages",
+            "[Categories]",
+            "[[edit]]",
+            "From cppreference.com",
+            "[]()#",
+            "[Category:",
+            "[Pages using deprecated"
+        };
 
-        // Category links: - [Category:...] or - [Pages using...]
-        if (line.find("[Category:") != std::string::npos) { return true; }
-        if (line.find("[Pages using deprecated") != std::string::npos) { return true; }
+        if (std::any_of(noise_fragments.begin(), noise_fragments.end(),
+                        [&line](const std::string_view fragment)
+                        {
+                            return line.find(fragment) != std::string_view::npos;
+                        }))
+        {
+            return true;
+        }
 
-        // Language links: - [English](...), - [Deutsch](...), etc.
-        if (line.size() >= 4 && line[0] == '-' && line[1] == ' ' &&
-            line[2] == '[' && line.find("cppreference.com/cpp/") != std::string::npos) { return true; }
+        // Markup with nothing attached to it: one hash, or a bare heading marker.
+        if (line == "#" || line == "#####") { return true; }
 
-        // Orphaned heading markers without text: #####
-        if (line == "#####") { return true; }
+        // Language links: - [English](...), - [Deutsch](...), and the rest.
+        if (line.size() >= 4 && line.starts_with("- [") &&
+            line.find("cppreference.com/cpp/") != std::string_view::npos) { return true; }
 
-        // Orphaned punctuation on its own line
-        std::string trimmed = trim_string(line);
-        if (trimmed == ":" || trimmed == ";" || trimmed == ",") { return true; }
+        // Orphaned punctuation on a line of its own -- a colon, a semicolon or a
+        // comma left behind when the LaTeX above it was stripped.
+        const std::string trimmed = trim_string(line);
+        static constexpr std::string_view orphan_punctuation = ":;,";
 
-        return false;
+        return trimmed.size() == 1 &&
+            orphan_punctuation.find(trimmed[0]) != std::string_view::npos;
     }
 
     static bool is_section_heading(const std::string& line)
@@ -441,14 +528,7 @@ namespace cppreference::parser
 
     static std::string trim_trailing_noise(const std::string& markdown)
     {
-        // Split into lines
-        std::vector<std::string> lines;
-        std::istringstream stream(markdown);
-        std::string line;
-        while (std::getline(stream, line))
-        {
-            lines.push_back(line);
-        }
+        const std::vector<std::string> lines = split_lines(markdown);
 
         if (lines.empty()) { return markdown; }
 
@@ -531,7 +611,7 @@ namespace cppreference::parser
 
                 result += lines[j] + "\n";
             }
-            result += "\n";
+            result += '\n';
         }
 
         return result;
@@ -548,14 +628,7 @@ namespace cppreference::parser
         // Fix MathJax/LaTeX patterns
         markdown = fix_mathjax(markdown);
 
-        // Split into lines
-        std::vector<std::string> lines;
-        std::istringstream stream(markdown);
-        std::string line;
-        while (std::getline(stream, line))
-        {
-            lines.push_back(line);
-        }
+        const std::vector<std::string> lines = split_lines(markdown);
 
         // Find all ### section headings
         std::vector<size_t> section_indices;
@@ -630,19 +703,16 @@ namespace cppreference::parser
         // Remove whitespace-only lines (spaces/tabs/nb-spaces) but keep truly empty lines
         {
             std::vector<std::string> kept_lines;
-            std::istringstream stream(markdown);
-            std::string line;
-            while (std::getline(stream, line))
+
+            for (const auto& line : split_lines(markdown))
             {
-                if (!line.empty() && trim_string(line).empty()) { continue; }
-                kept_lines.push_back(line);
+                if (line.empty() || !trim_string(line).empty())
+                {
+                    kept_lines.push_back(line);
+                }
             }
-            markdown.clear();
-            for (size_t i = 0; i < kept_lines.size(); i++)
-            {
-                markdown += kept_lines[i];
-                if (i < kept_lines.size() - 1) { markdown += "\n"; }
-            }
+
+            markdown = join_lines(kept_lines);
         }
 
         // Trim trailing whitespace

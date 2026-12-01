@@ -537,9 +537,18 @@ evidence.
 - `fix_cpp_spacing()` — inserts spaces after C++ keywords (`template`,
   `class`, `namespace`, `using`, `typedef`) when followed immediately by
   an alpha character.
+- `fix_mathjax()` — strips the escaped LaTeX cppreference emits alongside its
+  plain-text rendering (`\\(\\scriptsize O(N)\\)O(N)` becomes `O(N)`), drops a line
+  that was nothing but such a fragment, and rejoins a line the removal cut in half.
+  The needles and the LaTeX alphabet are named constants at the top of the pass,
+  and `split_lines()` / `join_lines()` / `erase_all()` are shared helpers rather
+  than inline loops.
 - Noise filtering: removes navigation headings, tool links, view links,
   action links, variant links, search links, "In other languages",
-  categories, edit links, nav list items, and navigation table rows.
+  categories, edit links, nav list items, and navigation table rows. The
+  substring tests are a `noise_fragments` table tested by one `any_of`, and the
+  single-character cases (a bare `#`, an orphaned `:` `;` or `,`) look up in a
+  string constant instead of comparing one by one.
 - Section extraction: finds the first useful `###` section (Template
   parameters) through the last useful section.
 - **Section trimming**: analyzes markdown from the end, identifies noise
