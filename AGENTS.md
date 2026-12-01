@@ -165,7 +165,7 @@ the module importers first among them.
 
 Matching the *pair* is not enough; it has to be the same **major version** as the
 compiler that wrote the `.pcm` files. Measured 2026-11-30 on
-`src/config/cppreference_config_impl.cpp`, same compilation database, four runs:
+`src/config/config_impl.cpp`, same compilation database, four runs:
 
 | language server | one build tree | both build trees merged |
 | --- | --- | --- |
@@ -200,7 +200,7 @@ LLVM_PROFILE_FILE=cppreference.profraw ./cppreference-mcp-tests
     -o cppreference.profdata
 /opt/homebrew/opt/llvm/bin/llvm-cov report ./cppreference-mcp-tests \
     -instr-profile=cppreference.profdata \
-    ../../src/server/protocol.cpp ../../src/db/cppreference_db_impl.cpp
+    ../../src/server/protocol.cpp ../../src/db/db_impl.cpp
 ```
 
 The two LLVM tools are the Homebrew ones, not `xcrun`. The profile comes from
@@ -233,28 +233,28 @@ src/
 │                             beside the executable or the defaults, then the
 │                             listener and its exit code
 ├── client/                 — module cppreference.client (static library)
-│   ├── cppreference_client.cppm
+│   ├── client.cppm
 │   │                             primary interface, re-exports both partitions
-│   ├── cppreference_client_client.cppm
+│   ├── client_client.cppm
 │   │                             Client: search(), get_page_html(),
 │   │                             get_page_content() (unused); the httplib
 │   │                             client and its mutex hide in Client::impl
-│   ├── cppreference_client_retry_budget.cppm
+│   ├── retry_budget.cppm
 │   │                             RetryBudget, request_budget_timeouts,
 │   │                             caller_wait_timeouts, fits_before_deadline()
-│   └── cppreference_client_impl.cpp
+│   └── client_impl.cpp
 │                             the only unit that includes httplib.h
 ├── server/
 │   ├── module cppreference.protocol (static library) — the JSON-free vocabulary
-│   │   ├── cppreference_protocol.cppm        — primary interface
-│   │   ├── cppreference_protocol_era.cppm    — Era: Modern | Legacy | Unknown
-│   │   ├── cppreference_protocol_request_context.cppm
+│   │   ├── protocol.cppm        — primary interface
+│   │   ├── era.cppm    — Era: Modern | Legacy | Unknown
+│   │   ├── request_context.cppm
 │   │   │                             RequestContext: mirrored streamable-HTTP
 │   │   │                             headers
-│   │   ├── cppreference_protocol_request_headers.cppm
+│   │   ├── request_headers.cppm
 │   │   │                             RequestHeaders: the facts the admission
 │   │   │                             rules inspect
-│   │   └── cppreference_protocol_impl.cpp    — empty; see Modules
+│   │   └── protocol_impl.cpp    — empty; see Modules
 │   ├── protocol.cpp/hpp      — dual-era MCP dispatch and validation   (seam)
 │   ├── protocol_response.hpp — ProtocolResponse: body + era served under (seam)
 │   ├── http_policy.hpp       — transport admission rules, free functions (seam)
@@ -262,47 +262,47 @@ src/
 │   ├── http_transport.cpp/hpp — one JSON-RPC request over HTTP          (seam)
 │   └── server.cpp/hpp        — listener, tool execution, wiring of the rest
 ├── parser/                   — module cppreference.parser (static library)
-│   ├── cppreference_parser.cppm
+│   ├── parser.cppm
 │   │                             primary interface
-│   ├── cppreference_parser_html_to_md.cppm
+│   ├── html_to_md.cppm
 │   │                             convert_html_to_markdown(); the fix_* passes
 │   │                             are exported for the suite
-│   ├── cppreference_parser_section.cppm
+│   ├── section.cppm
 │   │                             Section: one markdown section + noise flag
-│   └── cppreference_parser_impl.cpp
+│   └── parser_impl.cpp
 │                             the only unit that includes converter.hpp
 ├── config/                   — module cppreference.config (static library)
-│   ├── cppreference_config.cppm
+│   ├── config.cppm
 │   │                             primary; re-exports the section partitions
-│   ├── cppreference_config_config.cppm
+│   ├── config_config.cppm
 │   │                             Config: the two constructions, four accessors
-│   ├── cppreference_config_cache_config.cppm      — CacheConfig + its defaults
-│   ├── cppreference_config_client_config.cppm     — ClientConfig + its defaults
-│   ├── cppreference_config_content_config.cppm    — ContentConfig + its default
-│   ├── cppreference_config_server_config.cppm     — ServerConfig + its defaults
-│   ├── cppreference_config_application_config.cppm
+│   ├── cache_config.cppm      — CacheConfig + its defaults
+│   ├── client_config.cppm     — ClientConfig + its defaults
+│   ├── content_config.cppm    — ContentConfig + its default
+│   ├── server_config.cppm     — ServerConfig + its defaults
+│   ├── application_config.cppm
 │   │                             ApplicationConfig: the four sections
-│   └── cppreference_config_impl.cpp
+│   └── config_impl.cpp
 │                             the read and merge, validate(), require_range()
 ├── cache/                    — module cppreference.cache (static library)
-│   ├── cppreference_cache.cppm
+│   ├── cache.cppm
 │   │                             Cache: get() query, put() command; one type,
 │   │                             so the primary holds it with no partitions
-│   └── cppreference_cache_impl.cpp
+│   └── cache_impl.cpp
 │                             ~Cache() lives here, where SqliteDb is complete
 └── db/                       — module cppreference.db (static library)
-    ├── cppreference_db.cppm
+    ├── db.cppm
     │                             primary; imports :statement_guard without
     │                             re-exporting it
-    ├── cppreference_db_sqlite_db.cppm
+    ├── sqlite_db.cppm
     │                             SqliteDb: queries get/size_bytes/row_count,
     │                             commands put/evict_expired/evict_oldest, every
     │                             sqlite pointer behind impl
-    ├── cppreference_db_sqlite_error.cppm
+    ├── sqlite_error.cppm
     │                             SqliteError: operation, code, sqlite text
-    ├── cppreference_db_statement_guard.cppm
+    ├── statement_guard.cppm
     │                             detail::StatementGuard, module-internal
-    └── cppreference_db_impl.cpp
+    └── db_impl.cpp
                               the only unit that includes sqlite3.h
 ```
 
@@ -320,7 +320,7 @@ inside `SqliteDb::impl::init()`, because nothing outside that function can name
 it; `ToolCallHandler` is a `using` alias for the callback `Protocol`'s
 constructor takes, so it stays in `protocol.hpp`; `protocol.hpp` keeps the
 protocol constants (versions, `_meta` keys, error codes) beside `Protocol`,
-since they are values rather than types; and `cppreference_protocol_impl.cpp` is
+since they are values rather than types; and `protocol_impl.cpp` is
 an empty implementation unit, present only because a target needs a source
 outside the module file set.
 
@@ -565,7 +565,7 @@ repository.
   globs `src/*.c` into a `gumbo` static library (`C_STANDARD 99`).
 - Handles HTML5 parsing with proper DOM tree construction.
 
-### Post-Processing (cppreference_parser_impl.cpp)
+### Post-Processing (parser_impl.cpp)
 
 - `fix_urls()` — rewrites `(/` relative URLs to full
   `https://www.cppreference.com` URLs.
@@ -1056,7 +1056,7 @@ and is fixed; the async-signal-safety defect was not.
   database CMake generates instead of an old copy. It must stay untracked: a
   committed copy goes stale and points the IDE at another project's compiler.
 - clangd reports two `no matching function for call to 'fail'` errors in
-  `src/db/cppreference_db_impl.cpp` that nothing else does. Measured 2026-11-30:
+  `src/db/db_impl.cpp` that nothing else does. Measured 2026-11-30:
   `clang++ -fsyntax-only` with the file's own compile command is clean, clang-tidy
   is clean, a translation unit outside any module with the identical
   `std::format(...)` → `std::string_view` call is clean under the same clangd,

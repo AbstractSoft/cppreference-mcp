@@ -346,13 +346,13 @@ target_link_libraries(html_md PRIVATE gumbo)
 # sqlite3.h. StatementGuard lives in an interface partition that the primary
 # imports without re-exporting, so consumers can reach it but not name it.
 add_library(cppreference_db STATIC
-        src/db/cppreference_db_impl.cpp
+        src/db/db_impl.cpp
 )
 target_sources(cppreference_db PUBLIC FILE_SET CXX_MODULES FILES
-        src/db/cppreference_db.cppm
-        src/db/cppreference_db_sqlite_error.cppm
-        src/db/cppreference_db_sqlite_db.cppm
-        src/db/cppreference_db_statement_guard.cppm
+        src/db/db.cppm
+        src/db/sqlite_error.cppm
+        src/db/sqlite_db.cppm
+        src/db/statement_guard.cppm
 )
 # PRIVATE, and it matters twice over: the C library is the implementation unit's
 # business, and a static archive cannot carry its own dependency, so consumers
@@ -366,12 +366,12 @@ endif()
 # The HTML-to-markdown layer. The converter and gumbo behind it stay inside the
 # implementation unit, so the interface is std::string in, std::string out.
 add_library(cppreference_parser STATIC
-        src/parser/cppreference_parser_impl.cpp
+        src/parser/parser_impl.cpp
 )
 target_sources(cppreference_parser PUBLIC FILE_SET CXX_MODULES FILES
-        src/parser/cppreference_parser.cppm
-        src/parser/cppreference_parser_section.cppm
-        src/parser/cppreference_parser_html_to_md.cppm
+        src/parser/parser.cppm
+        src/parser/section.cppm
+        src/parser/html_to_md.cppm
 )
 target_link_libraries(cppreference_parser PRIVATE html_md)
 # PRIVATE for the same reason as the C library above: converter.hpp is the
@@ -385,13 +385,13 @@ target_include_directories(cppreference_parser PRIVATE ${html_md_SOURCE_DIR}/inc
 # implementation unit below has nothing in it but its own declaration — see the
 # comment there for why the file is still required.
 add_library(cppreference_protocol STATIC
-        src/server/cppreference_protocol_impl.cpp
+        src/server/protocol_impl.cpp
 )
 target_sources(cppreference_protocol PUBLIC FILE_SET CXX_MODULES FILES
-        src/server/cppreference_protocol.cppm
-        src/server/cppreference_protocol_era.cppm
-        src/server/cppreference_protocol_request_context.cppm
-        src/server/cppreference_protocol_request_headers.cppm
+        src/server/protocol.cppm
+        src/server/era.cppm
+        src/server/request_context.cppm
+        src/server/request_headers.cppm
 )
 
 # The configuration layer: the loader and the section types it produces. Each
@@ -399,16 +399,16 @@ target_sources(cppreference_protocol PUBLIC FILE_SET CXX_MODULES FILES
 # must satisfy stay in the implementation unit, so a consumer reads validated
 # values and never sees a range descriptor or a JSON document.
 add_library(cppreference_config STATIC
-        src/config/cppreference_config_impl.cpp
+        src/config/config_impl.cpp
 )
 target_sources(cppreference_config PUBLIC FILE_SET CXX_MODULES FILES
-        src/config/cppreference_config.cppm
-        src/config/cppreference_config_config.cppm
-        src/config/cppreference_config_application_config.cppm
-        src/config/cppreference_config_cache_config.cppm
-        src/config/cppreference_config_client_config.cppm
-        src/config/cppreference_config_content_config.cppm
-        src/config/cppreference_config_server_config.cppm
+        src/config/config.cppm
+        src/config/config_config.cppm
+        src/config/application_config.cppm
+        src/config/cache_config.cppm
+        src/config/client_config.cppm
+        src/config/content_config.cppm
+        src/config/server_config.cppm
 )
 # PUBLIC, and unlike the two above: the section partitions name the library's field
 # descriptor in their bodies, so an importer of cppreference.config must be able to
@@ -419,10 +419,10 @@ target_link_libraries(cppreference_config PUBLIC configuration::configuration)
 # module it is built on stays behind it, and the destructor that needs SqliteDb
 # complete is compiled here rather than at every site that owns a Cache.
 add_library(cppreference_cache STATIC
-        src/cache/cppreference_cache_impl.cpp
+        src/cache/cache_impl.cpp
 )
 target_sources(cppreference_cache PUBLIC FILE_SET CXX_MODULES FILES
-        src/cache/cppreference_cache.cppm
+        src/cache/cache.cppm
 )
 # PUBLIC on purpose, unlike the other two: Cache's interface names db::SqliteDb in a
 # member, so an importer of cppreference.cache must be able to load the storage
@@ -433,12 +433,12 @@ target_link_libraries(cppreference_cache PUBLIC cppreference_db)
 # cpp-httplib client sits in Client::impl, so importing this module puts neither
 # httplib.h nor a json type on a consumer's path.
 add_library(cppreference_client STATIC
-        src/client/cppreference_client_impl.cpp
+        src/client/client_impl.cpp
 )
 target_sources(cppreference_client PUBLIC FILE_SET CXX_MODULES FILES
-        src/client/cppreference_client.cppm
-        src/client/cppreference_client_retry_budget.cppm
-        src/client/cppreference_client_client.cppm
+        src/client/client.cppm
+        src/client/retry_budget.cppm
+        src/client/client_client.cppm
 )
 # PRIVATE: httplib.h and json.hpp belong to the implementation unit. The archive
 # still cannot carry its own dependency, so the link propagates to the executable
