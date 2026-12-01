@@ -137,11 +137,16 @@ protected:
 TEST(SqliteDbContract, QueriesAnswerAndCommandsReturnVoid)
 {
     static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().put("k", "v", 1))>);
+    static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().put_meta("k", "v"))>);
+    static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().clear())>);
+    static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().vacuum())>);
     static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().evict_expired())>);
     static_assert(std::is_void_v<decltype(std::declval<const db::SqliteDb&>().evict_oldest(1))>);
 
     static_assert(
         std::is_same_v<decltype(std::declval<const db::SqliteDb&>().get("k")), std::optional<std::string>>);
+    static_assert(std::is_same_v<decltype(std::declval<const db::SqliteDb&>().get_meta("k")),
+                                 std::optional<std::string>>);
     static_assert(std::is_same_v<decltype(std::declval<const db::SqliteDb&>().row_count()), std::size_t>);
     static_assert(std::is_same_v<decltype(std::declval<const db::SqliteDb&>().size_bytes()), std::size_t>);
 
@@ -197,6 +202,54 @@ TEST_F(SqliteDbTest, EvictExpiredDropsStaleRows)
     db::SqliteDb db{path_.string()};
     db.put("page:stale", "value", -1);
     db.evict_expired();
+    EXPECT_EQ(db.row_count(), 0u);
+}
+
+TEST_F(SqliteDbTest, MetaRoundTripsAndOutlivesClear)
+{
+    db::SqliteDb db{path_.string()};
+
+    // A store that has never recorded anything answers "absent", which is the
+    // first run over a database file written before the meta table existed.
+    EXPECT_FALSE(db.get_meta("converter_format_version").has_value());
+
+    db.put("page:a", "value", 300);
+    db.put_meta("converter_format_version", "1");
+    db.clear();
+
+    // clear() drops cached pages and nothing else: the meta row describes the
+    // store, and dropping it too would make the next run clear the store again.
+    EXPECT_EQ(db.row_count(), 0u);
+    EXPECT_FALSE(db.get("page:a").has_value());
+
+    const std::optional<std::string> version = db.get_meta("converter_format_version");
+    ASSERT_TRUE(version.has_value());
+    EXPECT_EQ(*version, "1");
+}
+
+// The reason Cache::ensure_format_version() vacuums rather than only clearing: a
+// DELETE frees pages inside the file and leaves the file the size it was, and the
+// size every write is measured against is the file.
+TEST_F(SqliteDbTest, ClearLeavesTheFileSizeAndVacuumReclaimsIt)
+{
+    db::SqliteDb db{path_.string()};
+
+    const std::string body(20 * 1024, 'x');
+    for (int row = 0; row < 100; ++row)
+    {
+        db.put("page:" + std::to_string(row), body, 300);
+    }
+
+    const std::size_t grown = db.size_bytes();
+    ASSERT_GT(grown, 100u * 1024u) << "the fixture never grew the store";
+
+    db.clear();
+    EXPECT_EQ(db.row_count(), 0u);
+    EXPECT_GE(db.size_bytes(), grown / 2) << "DELETE should not have shrunk the file";
+
+    db.vacuum();
+
+    EXPECT_LT(db.size_bytes(), grown / 4);
     EXPECT_EQ(db.row_count(), 0u);
 }
 
@@ -335,6 +388,78 @@ TEST_F(CacheTest, RoundTripThroughCacheLayer)
     const auto value = cache.get("page:cpp/container/map");
     ASSERT_TRUE(value.has_value());
     EXPECT_EQ(*value, "content");
+}
+
+// The store holds conversion output, not pages. A row written by an older converter
+// is not old data: it is output this build would no longer produce, and the client
+// has no way to tell it from a fresh answer.
+TEST_F(CacheTest, AStoreFromAnotherConverterIsCleared)
+{
+    {
+        cache::Cache older{path_.string(), 300, 50, 50, "1"};
+        older.put("page:cpp/container/map", "markdown from the old passes");
+    }
+
+    const cache::Cache newer{path_.string(), 300, 50, 50, "2"};
+
+    EXPECT_FALSE(newer.get("page:cpp/container/map").has_value());
+}
+
+TEST_F(CacheTest, AStoreFromTheSameConverterKeepsItsRows)
+{
+    {
+        cache::Cache first{path_.string(), 300, 50, 50, "7"};
+        first.put("page:kept", "content");
+    }
+
+    const cache::Cache second{path_.string(), 300, 50, 50, "7"};
+
+    ASSERT_TRUE(second.get("page:kept").has_value());
+    EXPECT_FALSE(second.cleared_on_open());
+}
+
+// A store that was cleared should not stay the size it was when it was full: every
+// later write measures the file, so an emptied-but-unreclaimed store reads as full
+// and evicts the rows that come after it, for as long as their TTL lasts.
+TEST_F(CacheTest, AStoreClearedForANewConverterIsReclaimedNotLeftFull)
+{
+    {
+        cache::Cache older{path_.string(), 300, 50, 50, "1"};
+
+        const std::string body(20 * 1024, 'x');
+        for (int row = 0; row < 100; ++row)
+        {
+            older.put("page:" + std::to_string(row), body);
+        }
+    }
+
+    db::SqliteDb grown{path_.string()};
+    const std::size_t before = grown.size_bytes();
+    ASSERT_GT(before, 100u * 1024u) << "the fixture never grew the store";
+    ASSERT_EQ(grown.row_count(), 100u);
+
+    const cache::Cache newer{path_.string(), 300, 50, 50, "2"};
+
+    EXPECT_TRUE(newer.cleared_on_open());
+    EXPECT_EQ(grown.row_count(), 0u);
+    EXPECT_LT(grown.size_bytes(), before / 4) << "the rows went but the file stayed";
+}
+
+// A row written before the version was ever recorded is as suspect as one that
+// names a different converter. The url-decoding change is why: an old key such as
+// `page:cpp/language/user_literal%23Standard_library` would otherwise stay readable.
+TEST_F(CacheTest, AStoreWithNoRecordedConverterIsCleared)
+{
+    {
+        // A row and no meta row: the shape of every database file written before
+        // this check existed.
+        db::SqliteDb db{path_.string()};
+        db.put("page:unversioned", "content", 300);
+    }
+
+    const cache::Cache current{path_.string(), 300, 50, 50, "3"};
+
+    EXPECT_FALSE(current.get("page:unversioned").has_value());
 }
 
 TEST_F(CacheTest, AbsentKeyAnswersNullopt)

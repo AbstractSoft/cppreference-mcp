@@ -17,8 +17,9 @@
 
 export module cppreference.config;
 
-// Primary module interface unit for configuration: the loader and the four section
-// types it produces, each carrying its own defaults as member initializers.
+// Primary module interface unit for configuration: the loader, the four section
+// types it produces — each carrying its own defaults as member initializers — and
+// the error a value outside its bounds raises.
 //
 // The configuration library itself is imported by the partitions that describe a
 // binding, and the primary deliberately does not re-export it: an importer of
@@ -32,3 +33,4 @@ export import :content_config;
 export import :server_config;
 export import :application_config;
 export import :config;
+export import :config_error;

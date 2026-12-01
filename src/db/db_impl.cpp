@@ -175,6 +175,9 @@ namespace cppreference::db
         sqlite3* db_ = nullptr;
         sqlite3_stmt* stmt_get_ = nullptr;
         sqlite3_stmt* stmt_put_ = nullptr;
+        sqlite3_stmt* stmt_get_meta_ = nullptr;
+        sqlite3_stmt* stmt_put_meta_ = nullptr;
+        sqlite3_stmt* stmt_clear_ = nullptr;
         sqlite3_stmt* stmt_evict_expired_ = nullptr;
         sqlite3_stmt* stmt_evict_oldest_ = nullptr;
         sqlite3_stmt* stmt_size_ = nullptr;
@@ -183,8 +186,8 @@ namespace cppreference::db
 
     void SqliteDb::impl::release()
     {
-        for (sqlite3_stmt* stmt : {stmt_get_, stmt_put_, stmt_evict_expired_, stmt_evict_oldest_,
-                                   stmt_size_, stmt_row_count_})
+        for (sqlite3_stmt* stmt : {stmt_get_, stmt_put_, stmt_get_meta_, stmt_put_meta_, stmt_clear_,
+                                   stmt_evict_expired_, stmt_evict_oldest_, stmt_size_, stmt_row_count_})
         {
             if (stmt != nullptr)
             {
@@ -194,6 +197,9 @@ namespace cppreference::db
 
         stmt_get_ = nullptr;
         stmt_put_ = nullptr;
+        stmt_get_meta_ = nullptr;
+        stmt_put_meta_ = nullptr;
+        stmt_clear_ = nullptr;
         stmt_evict_expired_ = nullptr;
         stmt_evict_oldest_ = nullptr;
         stmt_size_ = nullptr;
@@ -239,6 +245,14 @@ namespace cppreference::db
                                nullptr, nullptr, nullptr),
                   "create cache table", db_);
 
+            check(sqlite3_exec(db_,
+                               "CREATE TABLE IF NOT EXISTS meta ("
+                               "  key TEXT PRIMARY KEY,"
+                               "  value TEXT NOT NULL"
+                               ");",
+                               nullptr, nullptr, nullptr),
+                  "create meta table", db_);
+
             struct Preparation
             {
                 const char* operation;
@@ -251,6 +265,10 @@ namespace cppreference::db
                  &stmt_get_},
                 {"prepare put", "INSERT OR REPLACE INTO cache (key, content, expires_at) VALUES (?, ?, ?)",
                  &stmt_put_},
+                {"prepare get_meta", "SELECT value FROM meta WHERE key = ?", &stmt_get_meta_},
+                {"prepare put_meta", "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                 &stmt_put_meta_},
+                {"prepare clear", "DELETE FROM cache", &stmt_clear_},
                 {"prepare evict_expired", "DELETE FROM cache WHERE expires_at <= ?", &stmt_evict_expired_},
                 {"prepare evict_oldest",
                  "DELETE FROM cache WHERE rowid IN (SELECT rowid FROM cache ORDER BY expires_at ASC LIMIT ?)",
@@ -331,6 +349,36 @@ namespace cppreference::db
         return read_counter(store.stmt_row_count_, store.db_, "row_count");
     }
 
+    std::optional<std::string> SqliteDb::get_meta(const std::string_view key) const
+    {
+        impl& store = *impl_;
+        const detail::StatementGuard guard{store.stmt_get_meta_};
+
+        bind_text(store.stmt_get_meta_, 1, key, "get_meta", store.db_);
+
+        const int code = sqlite3_step(store.stmt_get_meta_);
+
+        // A key the store has never recorded is absent, not broken: the first run
+        // over an existing database file is exactly that case.
+        if (code == SQLITE_DONE)
+        {
+            return std::nullopt;
+        }
+
+        if (code != SQLITE_ROW)
+        {
+            fail("get_meta", code, store.db_);
+        }
+
+        const char* text = reinterpret_cast<const char*>(sqlite3_column_text(store.stmt_get_meta_, 0));
+        if (text == nullptr)
+        {
+            fail("get_meta", SQLITE_NOTFOUND, store.db_);
+        }
+
+        return std::string{text};
+    }
+
     // ── Commands ──────────────────────────────────────────────────────────────
 
     void SqliteDb::put(const std::string_view key, const std::string_view value,
@@ -345,6 +393,36 @@ namespace cppreference::db
         bind_int64(store.stmt_put_, 3, expires_at, "put", store.db_);
 
         check_done(sqlite3_step(store.stmt_put_), "put", store.db_);
+    }
+
+    void SqliteDb::put_meta(const std::string_view key, const std::string_view value) const
+    {
+        impl& store = *impl_;
+        const detail::StatementGuard guard{store.stmt_put_meta_};
+
+        bind_text(store.stmt_put_meta_, 1, key, "put_meta", store.db_);
+        bind_text(store.stmt_put_meta_, 2, value, "put_meta", store.db_);
+
+        check_done(sqlite3_step(store.stmt_put_meta_), "put_meta", store.db_);
+    }
+
+    void SqliteDb::clear() const
+    {
+        impl& store = *impl_;
+        const detail::StatementGuard guard{store.stmt_clear_};
+
+        check_done(sqlite3_step(store.stmt_clear_), "clear", store.db_);
+    }
+
+    void SqliteDb::vacuum() const
+    {
+        impl& store = *impl_;
+
+        // Executed rather than prepared: VACUUM is a statement that cannot run inside
+        // a transaction and cannot be stepped, so the one-call form is the only
+        // correct shape. Every command here commits on its own, and this one runs
+        // from Cache's constructor, before any reader can hold the object.
+        check(sqlite3_exec(store.db_, "VACUUM", nullptr, nullptr, nullptr), "vacuum", store.db_);
     }
 
     void SqliteDb::evict_expired() const

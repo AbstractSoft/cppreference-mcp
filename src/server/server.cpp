@@ -27,6 +27,7 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 
+#include "file_dump.hpp"
 #include "http_policy.hpp"
 #include "http_transport.hpp"
 
@@ -229,6 +230,34 @@ namespace cppreference::server
         log_message(std::format("Cache initialized: {}",
                                 resolve_data_path(config_.get_cache_config().path).string()));
 
+        // Worth the line: a converter change empties the store, and a run of cache
+        // misses that nobody logged reads as a broken cache rather than as a build
+        // that replaced the output the rows held.
+        if (cache_.cleared_on_open())
+        {
+            log_message("Cache cleared: its rows were written by a different converter");
+        }
+
+        // The dump directory is evidence for one run, not an archive. Emptying it
+        // here is what makes `files/` answer "what does this build produce" rather
+        // than "what has any build produced": a page served from the cache is not
+        // converted again, so its dump would otherwise survive from an older build
+        // with nothing to distinguish the two.
+        if (config_.get_content_config().dump_files)
+        {
+            const auto dumps = resolve_data_path("files");
+
+            try
+            {
+                file_dump::reset(dumps);
+                log_message(std::format("Dump directory cleared: {}", dumps.string()));
+            }
+            catch (const std::exception& e)
+            {
+                log_message(std::format("File dump error: {}", e.what()));
+            }
+        }
+
         // Deliberately minimal, and sound for the pinned cpp-httplib v0.16.0:
         // Server::stop() reads is_running_ (std::atomic<bool>), exchanges
         // svr_sock_ (std::atomic<socket_t>, where socket_t is int, so both are
@@ -312,6 +341,10 @@ namespace cppreference::server
         std::string content;
         std::string html;
         bool has_cache = false;
+        // Whether `content` is converter output rather than an error message. A cache
+        // hit is one by construction -- the store holds nothing else -- and a page
+        // that was just converted becomes one here.
+        bool is_converted = false;
 
         if (config_.get_cache_config().enabled)
         {
@@ -327,6 +360,7 @@ namespace cppreference::server
                 {
                     content = std::move(*cached);
                     has_cache = true;
+                    is_converted = true;
                     log_message(std::format("Cache hit for: {}", title));
                 }
                 else
@@ -349,6 +383,7 @@ namespace cppreference::server
                 try
                 {
                     content = cppreference::parser::convert_html_to_markdown(html);
+                    is_converted = true;
 
                     if (config_.get_cache_config().enabled)
                     {
@@ -380,24 +415,31 @@ namespace cppreference::server
             content = "No documentation found.";
         }
 
-        if (config_.get_content_config().dump_files && !html.empty())
+        if (config_.get_content_config().dump_files && is_converted)
         {
             try
             {
                 const auto dumps = resolve_data_path("files");
+
+                // The directory exists because the start-up reset created it. Asked
+                // for again here because that reset refuses a path it cannot vouch
+                // for -- relative, or a symbolic link -- and a refused reset must
+                // degrade to dumping where it always dumped, not to no dumps at all.
                 std::filesystem::create_directories(dumps);
-                std::string safe_title = title;
-                std::ranges::replace(safe_title, '/', '_');
-                std::ranges::replace(safe_title, ' ', '_');
 
-                const auto markdown_path = dumps / (safe_title + ".md");
-                const auto html_path = dumps / (safe_title + ".html");
+                file_dump::write(dumps, title, content, html);
 
-                std::ofstream{markdown_path} << content;
-                std::ofstream{html_path} << html;
+                // The path comes from the query, not from the command: write() acts
+                // and reports failure by throwing, so there is no return value here
+                // to treat as a status. A cache hit has no HTML to write -- the store
+                // holds the converted markdown, not the page -- and says so, because a
+                // missing .html would otherwise read as a half-finished dump.
+                const auto markdown_path = file_dump::markdown_path(dumps, title);
 
-                log_message(std::format("Dumped: {}, and {}",
-                                        markdown_path.string(), html_path.string()));
+                log_message(html.empty()
+                                ? std::format("Dumped: {} (cache hit; no .html)",
+                                              markdown_path.string())
+                                : std::format("Dumped: {} (.md and .html)", markdown_path.string()));
             }
             catch (const std::exception& e)
             {

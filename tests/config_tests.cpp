@@ -34,6 +34,7 @@ import cppreference.config;
 using cppreference::config::CacheConfig;
 using cppreference::config::ClientConfig;
 using cppreference::config::Config;
+using cppreference::config::ConfigError;
 using cppreference::config::ServerConfig;
 
 namespace
@@ -105,7 +106,7 @@ namespace
         try
         {
             Config{file.path()};
-            FAIL() << "expected std::runtime_error for " << expected_in_message;
+            FAIL() << "expected a rejected value for " << expected_in_message;
         }
         catch (const std::runtime_error& error)
         {
@@ -131,6 +132,34 @@ TEST(ConfigTypes, ValidatedFieldsAreUnsigned)
     static_assert(std::is_same_v<decltype(ClientConfig::rate_limit_retry_delay_ms), std::size_t>);
     static_assert(std::is_same_v<decltype(ClientConfig::max_retries), std::size_t>);
     static_assert(std::is_same_v<decltype(ServerConfig::thread_pool_size), std::size_t>);
+    SUCCEED();
+}
+
+// A value the bounds refuse is this layer's own failure, so it reports its own type:
+// the caller reads which key to fix off the exception instead of out of a message, and
+// there is no return value from the constructor to check for it.
+TEST(ConfigTest, ABoundRefusingAValueThrowsConfigError)
+{
+    const TempConfig file{R"({ "cache": { "max_size_mb": 0 } })"};
+
+    try
+    {
+        Config{file.path()};
+        FAIL() << "expected ConfigError for a value below its bound";
+    }
+    catch (const ConfigError& error)
+    {
+        EXPECT_EQ(error.key(), "cache.max_size_mb");
+        EXPECT_NE(std::string{error.what()}.find("must be between 1 and 1024"), std::string::npos)
+            << error.what();
+    }
+}
+
+TEST(ConfigTypes, ConfigErrorIsARuntimeError)
+{
+    // main()'s handler catches std::runtime_error, which is what lets a bad value end
+    // startup the same way a document that does not parse does.
+    static_assert(std::is_base_of_v<std::runtime_error, ConfigError>);
     SUCCEED();
 }
 

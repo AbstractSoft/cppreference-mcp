@@ -404,6 +404,7 @@ add_library(cppreference_config STATIC
 target_sources(cppreference_config PUBLIC FILE_SET CXX_MODULES FILES
         src/config/config.cppm
         src/config/config_config.cppm
+        src/config/config_error.cppm
         src/config/application_config.cppm
         src/config/cache_config.cppm
         src/config/client_config.cppm
@@ -456,6 +457,7 @@ add_executable(cppreference-mcp
         src/server/protocol.hpp
         src/server/protocol_response.hpp
         src/server/http_policy.hpp
+        src/server/file_dump.hpp
         src/server/http_verdict.hpp
         src/server/http_transport.cpp
         src/server/http_transport.hpp
@@ -568,6 +570,7 @@ if(BUILD_TESTS)
         tests/protocol_tests.cpp
         tests/config_tests.cpp
         tests/http_policy_tests.cpp
+        tests/file_dump_tests.cpp
         tests/http_transport_tests.cpp
         tests/cache_tests.cpp
         tests/client_budget_tests.cpp

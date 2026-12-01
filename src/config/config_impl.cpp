@@ -43,6 +43,11 @@ module;
 
 module cppreference.config;
 
+// Import what the unit names: ConfigError is thrown below, and reaching it through
+// the primary's re-export would work but hides the dependency. db_impl.cpp writes
+// the same line for :statement_guard, for the same reason.
+import :config_error;
+
 import configuration;
 
 namespace cppreference::config
@@ -68,6 +73,15 @@ namespace cppreference::config
         return {};
     }
 
+    // Defined here rather than in the partition so the message is built once, the way
+    // SqliteError's is: what `what()` says is the key path and the sentence the bound
+    // wrote, which is the line of config.json the operator has to fix.
+    ConfigError::ConfigError(const std::string_view key, const std::string_view detail)
+        : std::runtime_error{std::format("{} {}", key, detail)}
+        , key_{key}
+    {
+    }
+
     namespace
     {
         // The bounds a written value has to land in. The default for each field is
@@ -89,8 +103,8 @@ namespace cppreference::config
         {
             if (value < min_value || value > max_value)
             {
-                throw std::runtime_error(
-                    std::format("{} must be between {} and {}", key, min_value, max_value));
+                throw ConfigError(
+                    key, std::format("must be between {} and {}", min_value, max_value));
             }
         }
 

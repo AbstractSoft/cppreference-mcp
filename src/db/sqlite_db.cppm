@@ -28,16 +28,16 @@ export module cppreference.db:sqlite_db;
 
 namespace cppreference::db
 {
-    // Command Query Separation, and it is the interface's whole shape: the three
-    // queries return something and change nothing, the three commands change
-    // something and return nothing. There is no bool anywhere to ignore, so a
-    // failed write cannot pass for a successful one.
+    // Command Query Separation, and it is the interface's whole shape: the queries
+    // return something and change nothing, the commands change something and return
+    // nothing. There is no bool anywhere to ignore, so a failed write cannot pass
+    // for a successful one.
     //
     // Methods are const because this class is a handle: the handle does not change
     // when a row is written. It is now a handle over one pointer rather than over
     // eight, because a module interface cannot name a type that its importer cannot
     // see, and sqlite3* / sqlite3_stmt* belong to the C library. Everything the
-    // handle points at -- the database, the WAL pragma, the seven prepared
+    // handle points at -- the database, the WAL pragma, the nine prepared
     // statements -- lives in impl, in the implementation unit, where sqlite3.h is
     // included and the pointers are allowed to exist.
     //
@@ -62,10 +62,27 @@ namespace cppreference::db
         [[nodiscard]] std::size_t size_bytes() const;
         [[nodiscard]] std::size_t row_count() const;
 
+        // The meta table holds facts about the store itself rather than cached
+        // pages. Its one reader today records which converter wrote the rows, so a
+        // store written by an older build can be recognised instead of served.
+        [[nodiscard]] std::optional<std::string> get_meta(std::string_view key) const;
+
         // ── Commands ──────────────────────────────────────────────────────────
         void put(std::string_view key, std::string_view value, std::int64_t ttl_seconds) const;
+        void put_meta(std::string_view key, std::string_view value) const;
         void evict_expired() const;
         void evict_oldest(std::size_t count) const;
+
+        // Drops every cached page and nothing else: the meta rows survive, because
+        // they describe the store rather than its contents.
+        void clear() const;
+
+        // Hands the free pages back. A DELETE moves pages to the freelist and leaves
+        // `page_count` where it was, and `size_bytes()` is `page_count * page_size`,
+        // so a store that has just been emptied still reports its old size to every
+        // later query. This is the one command that makes it small again, and it
+        // belongs at startup: it rewrites the database, so no reader may be mid-step.
+        void vacuum() const;
 
     private:
         // The SQLite resources, and the only place that names them.
